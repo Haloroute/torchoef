@@ -9,12 +9,8 @@ authors = [
 ]
 requires-python = ">=3.10"
 dependencies = [
-    "assoc-scan>=0.1.0",
     "torch>=2.9.0",
 ]
-
-[project.scripts]
-torchoef = "torchoef:main"
 
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]
