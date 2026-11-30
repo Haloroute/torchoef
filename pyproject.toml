@@ -2,7 +2,8 @@
 name = "torchoef"
 version = "0.1.0"
 license = "MIT"
-description = "Add your description here"
+license-files = ["LICENSE"]
+description = "Differentiable parallel One-Euro filter for PyTorch using fixed-point iteration and associative scans."
 readme = "README.md"
 authors = [
     { name = "Haloroute", email = "topaz.and.numpy@gmail.com" }
