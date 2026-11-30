@@ -831,7 +831,7 @@ def _backward(ctx, d_output):
 scalar_forward.register_autograd(_backward, setup_context=_setup_context)
 
 
-def scan(forget, inputs):
+def scan(forget: Tensor, inputs: Tensor) -> Tensor:
     """Solve a first-order recurrence relation:
 
     .. math::
