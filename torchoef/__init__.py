@@ -1,2 +1,3 @@
-def main() -> None:
-    print("Hello from torchoef!")
+from .oef import OneEuroFilter, OneEuroFilterModule
+
+__all__ = ["OneEuroFilter", "OneEuroFilterModule"]
