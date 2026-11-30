@@ -75,6 +75,8 @@ def scan(
         (torch.Tensor): shape (B, C, T)
     """
     B, C, T = tokens.size()
+    if T == 1: # base case: single time step, return the token directly
+        return tokens.clone()
     padded_T = 1 << (T - 1).bit_length()
     if padded_T != T:
         pad_len = padded_T - T
