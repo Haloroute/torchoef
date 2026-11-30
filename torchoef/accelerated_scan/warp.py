@@ -17,7 +17,7 @@ module = load_inline(
     cpp_sources=[cpp_source],
     cuda_sources=[cuda_source],
     functions=['warpscan_forward', 'warpscan_backward'],
-    verbose=True,
+    verbose=False,
     extra_cuda_cflags=[
         "-O3",
         "--ptxas-options=-v",

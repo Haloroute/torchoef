@@ -7,7 +7,7 @@ Differentiable, parallel approximate [One-Euro filter](https://gery.casiez.net/1
 The standard One-Euro filter is sequential across time because its adaptive cutoff frequency depends on the smoothed velocity of the previously filtered signal. `torchoef` approximates it in parallel over the time dimension by iterating fixed-point updates, where each iteration solves two first-order linear recurrences (velocity smoothing and signal smoothing) via parallel associative scan.
 
 - **Variable-length & irregular sampling**: Supports arbitrary ascending timestamps (`timeline`) and frame validity masks (`mask`).
-- **Functional & learnable APIs**: Exposes `one_euro_filter_fn` and `OneEuroFilterModule` (per-channel learnable `f_min`, `beta`, and `f_d` constrained via `softplus`).
+- **Fixed-parameter & learnable APIs**: Exposes `OneEuroFilter` (takes explicit `f_min`, `beta`, `f_d` tensors) and `OneEuroFilterModule` (per-channel learnable `f_min`, `beta`, and `f_d` constrained via `softplus`).
 - **Memory-efficient gradients**: Optional `skip_grad=True` computes gradients only through the final fixed-point iteration.
 - **Scan backends**:
   - `torch` (default): Pure PyTorch parallel scan (CPU & CUDA).
@@ -24,11 +24,11 @@ pip install torchoef
 
 ## Usage
 
-### Functional API
+### Fixed-Parameter `OneEuroFilter`
 
 ```python
 import torch
-from torchoef.oef import one_euro_filter_fn
+from torchoef import OneEuroFilter
 
 N, C, T = 2, 3, 128
 signal = torch.randn(N, C, T)
@@ -39,24 +39,19 @@ f_min = torch.full((C,), 1.0)  # > 0
 beta = torch.full((C,), 0.1)   # >= 0
 f_d = torch.full((C,), 1.0)    # > 0
 
-filtered = one_euro_filter_fn(
-    signal,
-    mask,
-    timeline,
-    f_min,
-    beta,
-    f_d,
+oef = OneEuroFilter(
     n_loops=4,
     skip_grad=False,
     backend="torch",  # "torch" | "triton" | "cuda"
 )
+filtered = oef(signal, mask, timeline, f_min, beta, f_d)
 ```
 
-### Learnable `nn.Module`
+### Learnable `OneEuroFilterModule`
 
 ```python
 import torch
-from torchoef.oef import OneEuroFilterModule
+from torchoef import OneEuroFilterModule
 
 N, C, T = 2, 3, 128
 signal = torch.randn(N, C, T)
@@ -76,8 +71,8 @@ filtered = oef(signal, mask, timeline)
 
 | Symbol | Key Arguments |
 | --- | --- |
-| `one_euro_filter_fn` | `signal (N, C, T)`, `mask (N, T)`, `timeline (N, T)`, `f_min (C,)`, `beta (C,)`, `f_d (C,)`, `eps=1e-6`, `n_loops=4`, `skip_grad=False`, `backend="torch"` |
-| `OneEuroFilterModule` | `__init__(n_channels, eps=1e-6, n_loops=4, skip_grad=False, backend="torch")`; `forward(signal, mask, timeline) -> (N, C, T)` |
+| `OneEuroFilter` | `__init__(eps=1e-6, n_loops=4, skip_grad=False, backend="torch")`; `forward(signal (N, C, T), mask (N, T), timeline (N, T), f_min (C,), beta (C,), f_d (C,)) -> (N, C, T)` |
+| `OneEuroFilterModule` | `__init__(n_channels, eps=1e-6, n_loops=4, skip_grad=False, backend="torch")`; `forward(signal (N, C, T), mask (N, T), timeline (N, T)) -> (N, C, T)` |
 
 - `mask`: `1` / `True` marks valid frames, `0` / `False` marks masked/padding frames.
 - `timeline`: Frame timestamps in ascending order per sequence.
