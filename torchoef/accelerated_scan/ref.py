@@ -75,13 +75,16 @@ def scan(
         (torch.Tensor): shape (B, C, T)
     """
     B, C, T = tokens.size()
-    if T == 1: # base case: single time step, return the token directly
-        return tokens.clone()
+    if T <= 1 or B == 0 or C == 0: # base case: empty or single time step, keep gates in autograd graph
+        return add(mul(zeros_like(tokens), gates), tokens)
     padded_T = 1 << (T - 1).bit_length()
     if padded_T != T:
         pad_len = padded_T - T
         gates = F.pad(gates, (0, pad_len), value=1).contiguous()
         tokens = F.pad(tokens, (0, pad_len), value=0).contiguous()
+    else:
+        gates = gates.contiguous()
+        tokens = tokens.contiguous()
 
     level = int(math.log2(padded_T))
     _, x = scan1(gates, tokens, mul, add, zeros_like, ones_like, level=level, reverse=reverse)
