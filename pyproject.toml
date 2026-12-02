@@ -13,6 +13,11 @@ dependencies = [
     "torch>=2.10.0",
 ]
 
+[dependency-groups]
+test = [
+    "pytest>=8.0",
+]
+
 [build-system]
 requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
@@ -23,3 +28,11 @@ exclude = ["torchoef.csrc*"]
 
 [tool.setuptools.exclude-package-data]
 torchoef = ["csrc/*", "csrc/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "cuda: tests requiring a CUDA GPU and the compiled torchoef._C extension",
+    "triton: tests requiring a CUDA GPU and Triton",
+]
