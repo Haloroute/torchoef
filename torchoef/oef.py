@@ -1,10 +1,23 @@
-import importlib.util, sys, torch
+import importlib.util, math, sys, torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from collections.abc import Callable
 from torch import Tensor
 from typing import Literal
+
+
+def _validate_relaxation(relaxation: Literal["adaptive"] | float) -> Literal["adaptive"] | float:
+    """Validate and normalize the fixed-point relaxation setting."""
+    if relaxation == "adaptive":
+        return "adaptive"
+    assert (
+        isinstance(relaxation, (int, float))
+        and not isinstance(relaxation, bool)
+        and math.isfinite(relaxation)
+        and 0.0 < relaxation <= 1.0
+    ), 'The relaxation argument must be "adaptive" or a finite float in (0, 1].'
+    return float(relaxation)
 
 
 def _load_scan_fn(backend: Literal["torch", "cuda", "triton"]) -> Callable[[Tensor, Tensor], Tensor]:
@@ -68,6 +81,7 @@ def _one_euro_filter_fn(
     n_loops: int = 4,
     skip_grad: bool = False,
     scan_fn: Callable[[Tensor, Tensor], Tensor],
+    relaxation: Literal["adaptive"] | float = "adaptive",
 ) -> Tensor:
     """Calculate the approximate One-Euro filter value in parallel, using fixed-point algorithm and accelerated scan.
 
@@ -92,6 +106,10 @@ def _one_euro_filter_fn(
             Skip the gradient calculation for all loops, except the last one. Defaults to False.
         scan_fn (Callable[[Tensor, Tensor], Tensor]):
             First-order parallel associative scan function solving `x_t = a_t * x_{t-1} + b_t`.
+        relaxation (Literal["adaptive"] | float):
+            Fixed-point relaxation strategy to prevent oscillation. `"adaptive"` uses secant-norm
+            dynamic under-relaxation; a float in `(0, 1]` uses constant Krasnoselskii-Mann damping
+            (`1.0` is undamped Picard iteration). Defaults to `"adaptive"`.
 
     Returns:
         Tensor:
@@ -100,6 +118,7 @@ def _one_euro_filter_fn(
     # Step 1: Assert the arguments
     assert n_loops > 0, 'The number of loops must be at least 1.'
     assert callable(scan_fn), 'scan_fn must be callable.'
+    relaxation = _validate_relaxation(relaxation)
 
     # Step 2: Expand mask/timeline and classify frame states
     N, C, T = signal.shape
@@ -150,14 +169,52 @@ def _one_euro_filter_fn(
         b_x: Tensor = alpha_x_eff * x_clean # (N, C, T)
         return scan_fn(a_x, b_x) # (N, C, T)
 
+    # Step 5.5: Apply relaxation wrapper to suppress fixed-point oscillation
+    if relaxation == 1.0 or n_loops == 1:
+        def _iter_step(x_cur: Tensor, loop_idx: int) -> Tensor:
+            return _fixed_point_step(x_cur)
+    elif relaxation == "adaptive":
+        acc_dtype = torch.float64 if signal.dtype == torch.float64 else torch.float32
+        mask_acc = mask.to(acc_dtype)
+        w = torch.ones((N, C, 1), device=signal.device, dtype=acc_dtype)
+        r_prev: Tensor | None = None
+        r_prev_norm: Tensor | None = None
+        w_min = 0.05
+
+        def _iter_step(x_cur: Tensor, loop_idx: int) -> Tensor:
+            nonlocal w, r_prev, r_prev_norm
+            x_next = _fixed_point_step(x_cur)
+            if loop_idx == 0:
+                return x_next
+            r = x_next - x_cur
+            with torch.no_grad():
+                rf = r.detach().to(acc_dtype) * mask_acc
+                r_norm = torch.linalg.vector_norm(rf, dim=-1, keepdim=True)
+                if r_prev is not None and r_prev_norm is not None:
+                    dr_norm = torch.linalg.vector_norm(rf - r_prev, dim=-1, keepdim=True)
+                    valid = (r_prev_norm > 1e-30) & (dr_norm > (1e-12 * r_prev_norm).clamp_min(1e-30))
+                    w_cand = (w * (r_prev_norm / dr_norm.clamp_min(1e-30))).clamp(w_min, 1.0)
+                    w = torch.where(valid, w_cand, w)
+                r_prev = rf
+                r_prev_norm = r_norm
+            return x_cur + w.to(x_cur.dtype) * r
+    else:
+        relax_val = float(relaxation)
+
+        def _iter_step(x_cur: Tensor, loop_idx: int) -> Tensor:
+            x_next = _fixed_point_step(x_cur)
+            if loop_idx == 0:
+                return x_next
+            return x_cur + relax_val * (x_next - x_cur)
+
     if skip_grad and n_loops > 1:
         with torch.no_grad():
-            for _ in range(n_loops - 1):
-                x_d = _fixed_point_step(x_d)
-        x_d = _fixed_point_step(x_d)
+            for k in range(n_loops - 1):
+                x_d = _iter_step(x_d, k)
+        x_d = _iter_step(x_d, n_loops - 1)
     else:
-        for _ in range(n_loops):
-            x_d = _fixed_point_step(x_d)
+        for k in range(n_loops):
+            x_d = _iter_step(x_d, k)
 
     return x_d
 
@@ -169,7 +226,8 @@ class OneEuroFilter(nn.Module):
         eps: float = 1e-6,
         n_loops: int = 4,
         skip_grad: bool = False,
-        backend: Literal["torch", "cuda", "triton"] = "torch"
+        backend: Literal["torch", "cuda", "triton"] = "torch",
+        relaxation: Literal["adaptive"] | float = "adaptive",
     ):
         """Initialize the OneEuroFilter.
 
@@ -182,6 +240,10 @@ class OneEuroFilter(nn.Module):
                 Skip the gradient calculation for all loops, except the last one. Defaults to False.
             backend (str):
                 Backend to calculate the parallel scan ('torch', 'cuda', or 'triton'). Defaults to 'torch'.
+            relaxation (Literal["adaptive"] | float):
+                Fixed-point relaxation strategy to prevent oscillation. `"adaptive"` uses secant-norm
+                dynamic under-relaxation; a float in `(0, 1]` uses constant Krasnoselskii-Mann damping
+                (`1.0` is undamped Picard iteration). Defaults to `"adaptive"`.
         """
         super().__init__()
 
@@ -195,6 +257,7 @@ class OneEuroFilter(nn.Module):
         self.n_loops = n_loops
         self.skip_grad = skip_grad
         self.backend = backend
+        self.relaxation = _validate_relaxation(relaxation)
         self.scan_fn = _load_scan_fn(backend)
 
     def forward(
@@ -236,7 +299,8 @@ class OneEuroFilter(nn.Module):
             eps=self.eps,
             n_loops=self.n_loops,
             skip_grad=self.skip_grad,
-            scan_fn=self.scan_fn
+            scan_fn=self.scan_fn,
+            relaxation=self.relaxation,
         )
 
 
@@ -251,7 +315,8 @@ class OneEuroFilterModule(nn.Module):
         eps: float = 1e-6,
         n_loops: int = 4,
         skip_grad: bool = False,
-        backend: Literal["torch", "cuda", "triton"] = "torch"
+        backend: Literal["torch", "cuda", "triton"] = "torch",
+        relaxation: Literal["adaptive"] | float = "adaptive",
     ):
         """Initialize the OneEuroFilterModule.
 
@@ -266,6 +331,10 @@ class OneEuroFilterModule(nn.Module):
                 Skip the gradient calculation for all loops, except the last one. Defaults to False.
             backend (str):
                 Backend to calculate the parallel scan ('torch', 'cuda', or 'triton'). Defaults to 'torch'.
+            relaxation (Literal["adaptive"] | float):
+                Fixed-point relaxation strategy to prevent oscillation. `"adaptive"` uses secant-norm
+                dynamic under-relaxation; a float in `(0, 1]` uses constant Krasnoselskii-Mann damping
+                (`1.0` is undamped Picard iteration). Defaults to `"adaptive"`.
         """
         super().__init__()
 
@@ -281,6 +350,7 @@ class OneEuroFilterModule(nn.Module):
         self.n_loops = n_loops
         self.backend = backend
         self.skip_grad = skip_grad
+        self.relaxation = _validate_relaxation(relaxation)
         self.scan_fn = _load_scan_fn(backend)
 
         # Initialize the One-Euro filter parameters
@@ -324,5 +394,6 @@ class OneEuroFilterModule(nn.Module):
             eps=self.eps,
             n_loops=self.n_loops,
             skip_grad=self.skip_grad,
-            scan_fn=self.scan_fn
+            scan_fn=self.scan_fn,
+            relaxation=self.relaxation,
         )

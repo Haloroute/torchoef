@@ -7,6 +7,7 @@ Differentiable, parallel approximate [One-Euro filter](https://gery.casiez.net/1
 The standard One-Euro filter is sequential across time because its adaptive cutoff frequency depends on the smoothed velocity of the previously filtered signal. `torchoef` approximates it in parallel over the time dimension by iterating fixed-point updates, where each iteration solves two first-order linear recurrences (velocity smoothing and signal smoothing) via parallel associative scan.
 
 - **Variable-length & irregular sampling**: Supports arbitrary ascending timestamps (`timeline`) and frame validity masks (`mask`).
+- **Oscillation-damped fixed-point solver**: Uses secant-norm dynamic under-relaxation (`relaxation="adaptive"`, default) to prevent fixed-point oscillation and gradient explosion on noisy, high-`beta`, or large-amplitude signals, with optional fixed relaxation in `(0, 1]`.
 - **Fixed-parameter & learnable APIs**: Exposes `OneEuroFilter` (takes explicit `f_min`, `beta`, `f_d` tensors) and `OneEuroFilterModule` (per-channel learnable `f_min`, `beta`, and `f_d` constrained via `softplus`).
 - **Memory-efficient gradients**: Optional `skip_grad=True` computes gradients only through the final fixed-point iteration.
 - **Scan backends**:
@@ -101,12 +102,13 @@ filtered = oef(signal, mask, timeline)
 
 | Symbol | Key Arguments |
 | --- | --- |
-| `OneEuroFilter` | `__init__(eps=1e-6, n_loops=4, skip_grad=False, backend="torch")`; `forward(signal (N, C, T), mask (N, T), timeline (N, T), f_min (C,), beta (C,), f_d (C,)) -> (N, C, T)` |
-| `OneEuroFilterModule` | `__init__(n_channels, eps=1e-6, n_loops=4, skip_grad=False, backend="torch")`; `forward(signal (N, C, T), mask (N, T), timeline (N, T)) -> (N, C, T)` |
+| `OneEuroFilter` | `__init__(eps=1e-6, n_loops=4, skip_grad=False, backend="torch", relaxation="adaptive")`; `forward(signal (N, C, T), mask (N, T), timeline (N, T), f_min (C,), beta (C,), f_d (C,)) -> (N, C, T)` |
+| `OneEuroFilterModule` | `__init__(n_channels, eps=1e-6, n_loops=4, skip_grad=False, backend="torch", relaxation="adaptive")`; `forward(signal (N, C, T), mask (N, T), timeline (N, T)) -> (N, C, T)` |
 
 - `mask`: `1` / `True` marks valid frames, `0` / `False` marks masked/padding frames.
 - `timeline`: Frame timestamps in ascending order per sequence.
 - `n_loops`: Number of fixed-point iterations (`>= 1`).
+- `relaxation`: Fixed-point relaxation strategy: `"adaptive"` (secant-norm dynamic under-relaxation, default) or a float in `(0, 1]` for constant Krasnoselskii-Mann damping (`1.0` gives undamped Picard iteration).
 
 ## Acknowledgements
 
