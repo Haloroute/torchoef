@@ -309,29 +309,6 @@ jobs:
           path: wheelhouse/*.whl
           if-no-files-found: error
 
-  publish-pypi:
-    name: Publish pure-Python wheel & sdist to PyPI
-    needs:
-      - check-tag
-      - build-pure
-      - build-cuda-linux
-      - build-cuda-windows
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - name: Download pure-Python artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: dist-pure
-          path: dist
-
-      - name: Publish to PyPI (OIDC Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist
-
   publish-release:
     name: Create GitHub Release with all 5 wheels
     needs:
@@ -410,3 +387,23 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  publish-pypi:
+    name: Publish pure-Python wheel & sdist to PyPI
+    needs:
+      - publish-pages
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download pure-Python artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-pure
+          path: dist
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
