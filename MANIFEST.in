@@ -1,0 +1,16 @@
+include LICENSE
+include README.md
+include pyproject.toml
+include setup.py
+
+recursive-include torchoef/csrc *.cpp *.cu *.h *.hpp *.cuh
+recursive-include tests *.py
+
+prune .github
+prune scripts
+prune build
+prune dist
+prune wheels
+prune .pytest_cache
+
+global-exclude __pycache__ *.py[cod] *.so *.pyd

@@ -11,15 +11,45 @@ The standard One-Euro filter is sequential across time because its adaptive cuto
 - **Memory-efficient gradients**: Optional `skip_grad=True` computes gradients only through the final fixed-point iteration.
 - **Scan backends**:
   - `torch` (default): Pure PyTorch parallel scan (CPU & CUDA).
-  - `triton`: Triton GPU scan kernel (requires CUDA and Triton).
-  - `cuda`: Custom CUDA warp-scan kernel JIT-compiled via `load_inline` (requires CUDA toolkit).
+  - `triton`: Triton GPU scan kernel (requires CUDA and Triton; bundled with Linux CUDA PyTorch, or `triton-windows` on Windows).
+  - `cuda`: Custom CUDA C++ warp-scan kernel (`torchoef._C`) shipped via pre-built `+cu12` / `+cu13` wheels (Linux `x86_64` & Windows `amd64`) or built from source.
 
 ## Installation
 
-Requires Python >= 3.10 and PyTorch >= 2.9.0.
+Requires Python >= 3.10 and PyTorch >= 2.10.0.
+
+### Standard Install (`torch` and `triton` backends)
 
 ```bash
 pip install torchoef
+```
+
+> On Windows, using `backend="triton"` also requires `pip install triton-windows`.
+
+### Pre-built CUDA Backend (`backend="cuda"`)
+
+Pre-built CUDA wheels (`cp310-abi3` + PyTorch 2.10+ Stable ABI, compatible across Python 3.10+ and PyTorch 2.10+) are hosted on the GitHub Pages wheel index. Choose the index matching your PyTorch CUDA major version (`torch.version.cuda`):
+
+- **CUDA 12.6+ (`+cu12`)**:
+  ```bash
+  pip install torchoef --extra-index-url https://haloroute.github.io/torchoef/whl/cu12/
+  ```
+- **CUDA 13.0+ (`+cu13`)**:
+  ```bash
+  pip install torchoef --extra-index-url https://haloroute.github.io/torchoef/whl/cu13/
+  ```
+
+### Building the CUDA Extension from Source
+
+Requires a matching CUDA toolkit (`nvcc`) and `torch>=2.10.0` already installed in the environment:
+
+```bash
+TORCHOEF_CUDA_TAG=cu12 pip install --no-build-isolation .
+```
+
+or for CUDA 13:
+```bash
+TORCHOEF_CUDA_TAG=cu13 pip install --no-build-isolation .
 ```
 
 ## Usage
