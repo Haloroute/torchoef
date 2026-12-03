@@ -1,20 +1,68 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef USE_CUDA
+#define USE_CUDA 1
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <optional>
+#include <tuple>
 #include <type_traits>
 #include <vector>
-#include <cuda.h>
+
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
-#include <torch/extension.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/csrc/stable/library.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/inductor/aoti_torch/c/shim.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/util/shim_utils.h>
 
-#define CHECK_STRIDE(x) TORCH_CHECK(x.stride(-1) == 1 || x.size(-1) <= 1);
+#define CUDA_CHECK(expr)                                                          \
+    do {                                                                          \
+        const cudaError_t _cuda_err = (expr);                                     \
+        STD_TORCH_CHECK(                                                          \
+            _cuda_err == cudaSuccess,                                             \
+            "CUDA error: ",                                                       \
+            cudaGetErrorString(_cuda_err)                                         \
+        );                                                                        \
+    } while (0)
+
+#define CHECK_STRIDE(x)                                                           \
+    STD_TORCH_CHECK(                                                              \
+        (x).strides()[2] == 1 || (x).sizes()[2] <= 1,                             \
+        "Expected last dimension to be contiguous"                                \
+    )
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+__device__ __forceinline__ float bf16_bits_to_float(uint16_t bits) {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+__device__ __forceinline__ uint16_t float_to_bf16_bits_rn(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7fffffffU) > 0x7f800000U) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040U);
+    }
+    const uint32_t rounding_bias = 0x7fffU + ((u >> 16) & 1U);
+    return static_cast<uint16_t>((u + rounding_bias) >> 16);
+}
+#endif
 
 template <typename T>
 __device__ __forceinline__ float to_float(T x) {
@@ -28,7 +76,13 @@ __device__ __forceinline__ float to_float<__half>(__half x) {
 
 template <>
 __device__ __forceinline__ float to_float<__nv_bfloat16>(__nv_bfloat16 x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __bfloat162float(x);
+#else
+    uint16_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bf16_bits_to_float(bits);
+#endif
 }
 
 template <typename T>
@@ -43,7 +97,14 @@ __device__ __forceinline__ __half from_float<__half>(float x) {
 
 template <>
 __device__ __forceinline__ __nv_bfloat16 from_float<__nv_bfloat16>(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __float2bfloat16_rn(x);
+#else
+    const uint16_t bits = float_to_bf16_bits_rn(x);
+    __nv_bfloat16 out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+#endif
 }
 
 template <typename weight_t>
@@ -101,6 +162,7 @@ __device__ __forceinline__ void load_128<__half, true>(const __half* __restrict_
 template <>
 __device__ __forceinline__ void load_128<__nv_bfloat16, false>(const __nv_bfloat16* __restrict__ ptr, float* out) {
     const uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __nv_bfloat162 bf2[4];
     std::memcpy(bf2, &raw, sizeof(raw));
     #pragma unroll
@@ -109,11 +171,20 @@ __device__ __forceinline__ void load_128<__nv_bfloat16, false>(const __nv_bfloat
         out[2 * i] = f2.x;
         out[2 * i + 1] = f2.y;
     }
+#else
+    uint16_t raw16[8];
+    std::memcpy(raw16, &raw, sizeof(raw));
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        out[i] = bf16_bits_to_float(raw16[i]);
+    }
+#endif
 }
 
 template <>
 __device__ __forceinline__ void load_128<__nv_bfloat16, true>(const __nv_bfloat16* __restrict__ ptr, float* out) {
     const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(ptr));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __nv_bfloat162 bf2[4];
     std::memcpy(bf2, &raw, sizeof(raw));
     #pragma unroll
@@ -122,6 +193,14 @@ __device__ __forceinline__ void load_128<__nv_bfloat16, true>(const __nv_bfloat1
         out[2 * i] = f2.x;
         out[2 * i + 1] = f2.y;
     }
+#else
+    uint16_t raw16[8];
+    std::memcpy(raw16, &raw, sizeof(raw));
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        out[i] = bf16_bits_to_float(raw16[i]);
+    }
+#endif
 }
 
 template <typename weight_t, bool kStreamCS = false>
@@ -173,25 +252,43 @@ __device__ __forceinline__ void store_128<__half, true>(__half* __restrict__ ptr
 
 template <>
 __device__ __forceinline__ void store_128<__nv_bfloat16, false>(__nv_bfloat16* __restrict__ ptr, const float* vals) {
+    uint4 raw;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __nv_bfloat162 bf2[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         bf2[i] = __floats2bfloat162_rn(vals[2 * i], vals[2 * i + 1]);
     }
-    uint4 raw;
     std::memcpy(&raw, bf2, sizeof(raw));
+#else
+    uint16_t raw16[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        raw16[i] = float_to_bf16_bits_rn(vals[i]);
+    }
+    std::memcpy(&raw, raw16, sizeof(raw));
+#endif
     *reinterpret_cast<uint4*>(ptr) = raw;
 }
 
 template <>
 __device__ __forceinline__ void store_128<__nv_bfloat16, true>(__nv_bfloat16* __restrict__ ptr, const float* vals) {
+    uint4 raw;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __nv_bfloat162 bf2[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         bf2[i] = __floats2bfloat162_rn(vals[2 * i], vals[2 * i + 1]);
     }
-    uint4 raw;
     std::memcpy(&raw, bf2, sizeof(raw));
+#else
+    uint16_t raw16[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        raw16[i] = float_to_bf16_bits_rn(vals[i]);
+    }
+    std::memcpy(&raw, raw16, sizeof(raw));
+#endif
     __stcs(reinterpret_cast<uint4*>(ptr), raw);
 }
 
@@ -618,7 +715,7 @@ __device__ __forceinline__ void process_chunk(
         exT = 0.0f;
     }
 
-    constexpr bool kEarlyO = (kNSteps <= 4);
+    constexpr bool kEarlyO = kSingleChunk && (kNSteps <= 4);
     float o[kNSteps];
     if constexpr (kBackward && kEarlyO) {
         load_vec<weight_t, kNSteps, kAligned16, kExactVec>(seqOutput, elemIdx, seqlen, 0.0f, o, fullChunk);
@@ -1148,26 +1245,26 @@ scan_decoupled(
         constexpr int shortThreads = kWarps * 32; \
         if (output) { \
             scan_short<weight_t, kNSteps, kSubWarpWidth, kWarps, kAligned16, kExactVec, true, true><<<shortGrid, shortThreads, 0, stream>>>( \
-                reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>()), \
-                reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>()), \
-                reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>()), \
+                reinterpret_cast<const weight_t*>(gates.data_ptr()), \
+                reinterpret_cast<const weight_t*>(tokens.data_ptr()), \
+                reinterpret_cast<weight_t*>(out.data_ptr()), \
                 reinterpret_cast<const weight_t*>(output), \
                 reinterpret_cast<weight_t*>(gateGradOut), \
                 dim_stride, num_seqs, seqlen \
             ); \
         } else if (reverse) { \
             scan_short<weight_t, kNSteps, kSubWarpWidth, kWarps, kAligned16, kExactVec, false, true><<<shortGrid, shortThreads, 0, stream>>>( \
-                reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>()), \
-                reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>()), \
-                reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>()), \
+                reinterpret_cast<const weight_t*>(gates.data_ptr()), \
+                reinterpret_cast<const weight_t*>(tokens.data_ptr()), \
+                reinterpret_cast<weight_t*>(out.data_ptr()), \
                 nullptr, nullptr, \
                 dim_stride, num_seqs, seqlen \
             ); \
         } else { \
             scan_short<weight_t, kNSteps, kSubWarpWidth, kWarps, kAligned16, kExactVec, false, false><<<shortGrid, shortThreads, 0, stream>>>( \
-                reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>()), \
-                reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>()), \
-                reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>()), \
+                reinterpret_cast<const weight_t*>(gates.data_ptr()), \
+                reinterpret_cast<const weight_t*>(tokens.data_ptr()), \
+                reinterpret_cast<weight_t*>(out.data_ptr()), \
                 nullptr, nullptr, \
                 dim_stride, num_seqs, seqlen \
             ); \
@@ -1186,26 +1283,26 @@ scan_decoupled(
 #define DISPATCH_SCAN_FLAGS(weight_t, kNSteps, kNWarps, kAligned16, kExactVec, kSingleChunk, grid, kNThreads, stream, gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse) \
     if (output) { \
         scan<weight_t, kNSteps, kNWarps, kAligned16, kExactVec, true, true, kSingleChunk><<<grid, kNThreads, 0, stream>>>( \
-            reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>()), \
+            reinterpret_cast<const weight_t*>(gates.data_ptr()), \
+            reinterpret_cast<const weight_t*>(tokens.data_ptr()), \
+            reinterpret_cast<weight_t*>(out.data_ptr()), \
             reinterpret_cast<const weight_t*>(output), \
             reinterpret_cast<weight_t*>(gateGradOut), \
             dim_stride, seqlen \
         ); \
     } else if (reverse) { \
         scan<weight_t, kNSteps, kNWarps, kAligned16, kExactVec, false, true, kSingleChunk><<<grid, kNThreads, 0, stream>>>( \
-            reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>()), \
+            reinterpret_cast<const weight_t*>(gates.data_ptr()), \
+            reinterpret_cast<const weight_t*>(tokens.data_ptr()), \
+            reinterpret_cast<weight_t*>(out.data_ptr()), \
             nullptr, nullptr, \
             dim_stride, seqlen \
         ); \
     } else { \
         scan<weight_t, kNSteps, kNWarps, kAligned16, kExactVec, false, false, kSingleChunk><<<grid, kNThreads, 0, stream>>>( \
-            reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>()), \
+            reinterpret_cast<const weight_t*>(gates.data_ptr()), \
+            reinterpret_cast<const weight_t*>(tokens.data_ptr()), \
+            reinterpret_cast<weight_t*>(out.data_ptr()), \
             nullptr, nullptr, \
             dim_stride, seqlen \
         ); \
@@ -1235,9 +1332,9 @@ static inline TileState* get_decoupled_scratch(
     cudaStream_t stream,
     size_t needStateBytes,
     size_t needCounterBytes,
-    at::Tensor& fallbackStateHolder,
-    at::Tensor& fallbackCounterHolder,
-    const at::TensorOptions& opts,
+    torch::stable::Tensor& fallbackStateHolder,
+    torch::stable::Tensor& fallbackCounterHolder,
+    const torch::stable::Tensor& refTensor,
     int& genReady1,
     int*& outCounters
 ) {
@@ -1246,10 +1343,20 @@ static inline TileState* get_decoupled_scratch(
         capStatus != cudaStreamCaptureStatusNone ||
         needStateBytes > (16ULL << 20)) {
         genReady1 = 1;
-        fallbackStateHolder = at::empty({static_cast<int64_t>((needStateBytes + 3) / 4)}, opts);
-        fallbackCounterHolder = at::empty({static_cast<int64_t>((needCounterBytes + 3) / 4)}, opts);
-        AT_CUDA_CHECK(cudaMemsetAsync(fallbackStateHolder.data_ptr(), 0, needStateBytes, stream));
-        AT_CUDA_CHECK(cudaMemsetAsync(fallbackCounterHolder.data_ptr(), 0, needCounterBytes, stream));
+        const int64_t stateIntElems = static_cast<int64_t>((needStateBytes + 3) / 4);
+        const int64_t counterIntElems = static_cast<int64_t>((needCounterBytes + 3) / 4);
+        fallbackStateHolder = torch::stable::new_empty(
+            refTensor,
+            {stateIntElems},
+            torch::headeronly::ScalarType::Int
+        );
+        fallbackCounterHolder = torch::stable::new_empty(
+            refTensor,
+            {counterIntElems},
+            torch::headeronly::ScalarType::Int
+        );
+        CUDA_CHECK(cudaMemsetAsync(fallbackStateHolder.data_ptr(), 0, needStateBytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(fallbackCounterHolder.data_ptr(), 0, needCounterBytes, stream));
         outCounters = reinterpret_cast<int*>(fallbackCounterHolder.data_ptr());
         return reinterpret_cast<TileState*>(fallbackStateHolder.data_ptr());
     }
@@ -1265,55 +1372,57 @@ static inline TileState* get_decoupled_scratch(
             break;
         }
     }
-    if (!found && entries.size() < 32) {
+    if (!found && entries.size() < 64) {
         entries.push_back(DecoupledScratchEntry{device, stream, nullptr, 0, nullptr, 0, 1});
         found = &entries.back();
-    } else if (!found) {
-        for (auto& e : entries) {
-            if (e.device == device && cudaStreamQuery(e.stream) == cudaSuccess) {
-                e.stream = stream;
-                found = &e;
-                break;
-            }
-        }
     }
     if (!found) {
         genReady1 = 1;
-        fallbackStateHolder = at::empty({static_cast<int64_t>((needStateBytes + 3) / 4)}, opts);
-        fallbackCounterHolder = at::empty({static_cast<int64_t>((needCounterBytes + 3) / 4)}, opts);
-        AT_CUDA_CHECK(cudaMemsetAsync(fallbackStateHolder.data_ptr(), 0, needStateBytes, stream));
-        AT_CUDA_CHECK(cudaMemsetAsync(fallbackCounterHolder.data_ptr(), 0, needCounterBytes, stream));
+        const int64_t stateIntElems = static_cast<int64_t>((needStateBytes + 3) / 4);
+        const int64_t counterIntElems = static_cast<int64_t>((needCounterBytes + 3) / 4);
+        fallbackStateHolder = torch::stable::new_empty(
+            refTensor,
+            {stateIntElems},
+            torch::headeronly::ScalarType::Int
+        );
+        fallbackCounterHolder = torch::stable::new_empty(
+            refTensor,
+            {counterIntElems},
+            torch::headeronly::ScalarType::Int
+        );
+        CUDA_CHECK(cudaMemsetAsync(fallbackStateHolder.data_ptr(), 0, needStateBytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(fallbackCounterHolder.data_ptr(), 0, needCounterBytes, stream));
         outCounters = reinterpret_cast<int*>(fallbackCounterHolder.data_ptr());
         return reinterpret_cast<TileState*>(fallbackStateHolder.data_ptr());
     }
 
     if (found->capBytes < needStateBytes) {
         if (found->ptr != nullptr) {
-            AT_CUDA_CHECK(cudaStreamSynchronize(stream));
-            AT_CUDA_CHECK(cudaFree(found->ptr));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(found->ptr));
             found->ptr = nullptr;
             found->capBytes = 0;
         }
         size_t allocBytes = (needStateBytes + 4095) & ~size_t(4095);
-        AT_CUDA_CHECK(cudaMalloc(&found->ptr, allocBytes));
-        AT_CUDA_CHECK(cudaMemsetAsync(found->ptr, 0, allocBytes, stream));
+        CUDA_CHECK(cudaMalloc(&found->ptr, allocBytes));
+        CUDA_CHECK(cudaMemsetAsync(found->ptr, 0, allocBytes, stream));
         found->capBytes = allocBytes;
         found->gen = 1;
     } else if (found->gen >= 500000000) {
-        AT_CUDA_CHECK(cudaMemsetAsync(found->ptr, 0, found->capBytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(found->ptr, 0, found->capBytes, stream));
         found->gen = 1;
     }
 
     if (found->counterCapBytes < needCounterBytes) {
         if (found->counterPtr != nullptr) {
-            AT_CUDA_CHECK(cudaStreamSynchronize(stream));
-            AT_CUDA_CHECK(cudaFree(found->counterPtr));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(found->counterPtr));
             found->counterPtr = nullptr;
             found->counterCapBytes = 0;
         }
         size_t allocCounterBytes = (needCounterBytes + 4095) & ~size_t(4095);
-        AT_CUDA_CHECK(cudaMalloc(&found->counterPtr, allocCounterBytes));
-        AT_CUDA_CHECK(cudaMemsetAsync(found->counterPtr, 0, allocCounterBytes, stream));
+        CUDA_CHECK(cudaMalloc(&found->counterPtr, allocCounterBytes));
+        CUDA_CHECK(cudaMemsetAsync(found->counterPtr, 0, allocCounterBytes, stream));
         found->counterCapBytes = allocCounterBytes;
     }
 
@@ -1404,14 +1513,31 @@ static inline int get_scan_active_blocks_per_sm(int device) {
     return blocksPerSM;
 }
 
-template <typename weight_t, typename torch_weight_t, int kTileSteps, bool kAligned16, bool kExactVec, bool kBackward, bool kReverse>
+static inline int get_sm_count(int device) {
+    constexpr int kMaxCachedDevices = 64;
+    static std::atomic<int> cache[kMaxCachedDevices];
+    if (device >= 0 && device < kMaxCachedDevices) {
+        const int cached = cache[device].load(std::memory_order_relaxed);
+        if (cached != 0) {
+            return cached;
+        }
+    }
+    int sm_count = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+    if (device >= 0 && device < kMaxCachedDevices) {
+        cache[device].store(sm_count, std::memory_order_relaxed);
+    }
+    return sm_count;
+}
+
+template <typename weight_t, int kTileSteps, bool kAligned16, bool kExactVec, bool kBackward, bool kReverse>
 static inline bool try_dispatch_decoupled_typed(
     int device,
     int sm_count,
     cudaStream_t stream,
-    const at::Tensor& gates,
-    const at::Tensor& tokens,
-    const at::Tensor& out,
+    const torch::stable::Tensor& gates,
+    const torch::stable::Tensor& tokens,
+    const torch::stable::Tensor& out,
     const void* output,
     void* gateGradOut,
     int64_t dim_stride,
@@ -1439,20 +1565,20 @@ static inline bool try_dispatch_decoupled_typed(
 
     const size_t needStateBytes = static_cast<size_t>(num_seqs) * static_cast<size_t>(nTiles) * sizeof(TileState);
     const size_t needCounterBytes = static_cast<size_t>(num_seqs) * sizeof(int);
-    at::Tensor fallbackStateHolder;
-    at::Tensor fallbackCounterHolder;
+    torch::stable::Tensor fallbackStateHolder;
+    torch::stable::Tensor fallbackCounterHolder;
     int genReady1 = 1;
     int* tileCounters = nullptr;
     TileState* allStates = get_decoupled_scratch(
         device, stream, needStateBytes, needCounterBytes,
         fallbackStateHolder, fallbackCounterHolder,
-        gates.options().dtype(at::kInt), genReady1, tileCounters
+        gates, genReady1, tileCounters
     );
 
     dim3 grid(static_cast<unsigned int>(nTiles), static_cast<unsigned int>(num_seqs));
-    const auto* gatesPtr = reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>());
-    const auto* tokensPtr = reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>());
-    auto* outPtr = reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>());
+    const auto* gatesPtr = reinterpret_cast<const weight_t*>(gates.data_ptr());
+    const auto* tokensPtr = reinterpret_cast<const weight_t*>(tokens.data_ptr());
+    auto* outPtr = reinterpret_cast<weight_t*>(out.data_ptr());
     const auto* outputPtr = kBackward ? reinterpret_cast<const weight_t*>(output) : nullptr;
     auto* gateGradPtr = kBackward ? reinterpret_cast<weight_t*>(gateGradOut) : nullptr;
 
@@ -1475,14 +1601,14 @@ static inline bool try_dispatch_decoupled_typed(
     return true;
 }
 
-template <typename weight_t, typename torch_weight_t, int kTileSteps, bool kAligned16, bool kExactVec>
+template <typename weight_t, int kTileSteps, bool kAligned16, bool kExactVec>
 static inline bool try_dispatch_decoupled_dir(
     int device,
     int sm_count,
     cudaStream_t stream,
-    const at::Tensor& gates,
-    const at::Tensor& tokens,
-    const at::Tensor& out,
+    const torch::stable::Tensor& gates,
+    const torch::stable::Tensor& tokens,
+    const torch::stable::Tensor& out,
     const void* output,
     void* gateGradOut,
     int64_t dim_stride,
@@ -1523,42 +1649,47 @@ static inline bool try_dispatch_decoupled_dir(
     outFullWaveBlocks = std::max(1, sm_count * scanActiveBlocksPerSM);
 
     if (output) {
-        return try_dispatch_decoupled_typed<weight_t, torch_weight_t, kTileSteps, kAligned16, kExactVec, true, true>(
+        return try_dispatch_decoupled_typed<weight_t, kTileSteps, kAligned16, kExactVec, true, true>(
             device, sm_count, stream, gates, tokens, out, output, gateGradOut,
             dim_stride, num_seqs, seqlen, maxPaddedLen, scanActiveBlocksPerSM
         );
     } else if (reverse) {
-        return try_dispatch_decoupled_typed<weight_t, torch_weight_t, kTileSteps, kAligned16, kExactVec, false, true>(
+        return try_dispatch_decoupled_typed<weight_t, kTileSteps, kAligned16, kExactVec, false, true>(
             device, sm_count, stream, gates, tokens, out, nullptr, nullptr,
             dim_stride, num_seqs, seqlen, maxPaddedLen, scanActiveBlocksPerSM
         );
     } else {
-        return try_dispatch_decoupled_typed<weight_t, torch_weight_t, kTileSteps, kAligned16, kExactVec, false, false>(
+        return try_dispatch_decoupled_typed<weight_t, kTileSteps, kAligned16, kExactVec, false, false>(
             device, sm_count, stream, gates, tokens, out, nullptr, nullptr,
             dim_stride, num_seqs, seqlen, maxPaddedLen, scanActiveBlocksPerSM
         );
     }
 }
 
-template <typename weight_t, typename torch_weight_t>
+template <typename weight_t>
 void
 warpscan(
-    const at::Tensor &gates,
-    const at::Tensor &tokens,
-    const at::Tensor &out,
+    const torch::stable::Tensor &gates,
+    const torch::stable::Tensor &tokens,
+    const torch::stable::Tensor &out,
     const void *output,
     void *gateGradOut,
     const bool reverse
 ) {
-    const auto strides = tokens.strides();
-    const int64_t dim_stride = strides[1];
     CHECK_STRIDE(tokens);
     CHECK_STRIDE(gates);
 
     const auto sizes = tokens.sizes();
     const int64_t batch_size = sizes[0];
     const int64_t dim = sizes[1];
+    STD_TORCH_CHECK(
+        sizes[2] <= std::numeric_limits<int>::max(),
+        "Sequence length exceeds INT_MAX"
+    );
     const int seqlen = static_cast<int>(sizes[2]);
+    // Inputs are contiguous (B, C, T), so each (b, c) sequence is packed at stride `seqlen`
+    // regardless of strides[1] when dim == 1 (e.g., (B, T, 1).transpose(1, 2)).
+    const int64_t dim_stride = sizes[2];
 
     if (batch_size == 0 || dim == 0 || seqlen == 0) {
         return;
@@ -1577,7 +1708,11 @@ warpscan(
     const int headPadPossible = (aligned16 && (dim_stride % kVecElems != 0)) ? (kVecElems - 1) : 0;
     const int maxPaddedLen = seqlen + headPadPossible;
 
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int device = static_cast<int>(gates.get_device_index());
+    void* stream_ptr = nullptr;
+    TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(device, &stream_ptr));
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+
     const int64_t num_seqs = batch_size * dim;
 
     if (maxPaddedLen <= 4 * kVecElems) {
@@ -1604,103 +1739,175 @@ warpscan(
         DISPATCH_SCAN_ALIGN(weight_t, kVecElems, 8, true, aligned16, exactVec, grid, 256, stream,
             gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
     } else {
-        const int device = gates.get_device();
-        const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        const int sm_count = get_sm_count(device);
         constexpr int kTileSteps = kVecElems;
         int fullWaveBlocks = 2 * sm_count;
 
         bool launchedDecoupled = false;
         if (exactVec) {
-            launchedDecoupled = try_dispatch_decoupled_dir<weight_t, torch_weight_t, kTileSteps, true, true>(
+            launchedDecoupled = try_dispatch_decoupled_dir<weight_t, kTileSteps, true, true>(
                 device, sm_count, stream, gates, tokens, out, output, gateGradOut,
                 dim_stride, num_seqs, seqlen, maxPaddedLen, reverse, fullWaveBlocks
             );
         } else if (aligned16) {
-            launchedDecoupled = try_dispatch_decoupled_dir<weight_t, torch_weight_t, kTileSteps, true, false>(
+            launchedDecoupled = try_dispatch_decoupled_dir<weight_t, kTileSteps, true, false>(
                 device, sm_count, stream, gates, tokens, out, output, gateGradOut,
                 dim_stride, num_seqs, seqlen, maxPaddedLen, reverse, fullWaveBlocks
             );
         } else {
-            launchedDecoupled = try_dispatch_decoupled_dir<weight_t, torch_weight_t, kTileSteps, false, false>(
+            launchedDecoupled = try_dispatch_decoupled_dir<weight_t, kTileSteps, false, false>(
                 device, sm_count, stream, gates, tokens, out, output, gateGradOut,
                 dim_stride, num_seqs, seqlen, maxPaddedLen, reverse, fullWaveBlocks
             );
         }
 
-        if (launchedDecoupled) {
-            return;
-        } else if (maxPaddedLen <= 512 * kVecElems) {
-            dim3 grid(static_cast<unsigned int>(num_seqs));
-            DISPATCH_SCAN_ALIGN(weight_t, kVecElems, 16, true, aligned16, exactVec, grid, 512, stream,
-                gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
-        } else if ((maxPaddedLen <= 1024 * kVecElems) && (num_seqs < fullWaveBlocks)) {
-            dim3 grid(static_cast<unsigned int>(num_seqs));
-            DISPATCH_SCAN_ALIGN(weight_t, 2 * kVecElems, 16, true, aligned16, exactVec, grid, 512, stream,
-                gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
-        } else if constexpr (sizeof(weight_t) == 4) {
-            dim3 grid(static_cast<unsigned int>(num_seqs));
-            DISPATCH_SCAN_ALIGN(weight_t, 2 * kVecElems, 8, false, aligned16, exactVec, grid, 256, stream,
-                gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
-        } else if (output != nullptr) {
-            dim3 grid(static_cast<unsigned int>(num_seqs));
-            DISPATCH_SCAN_ALIGN(weight_t, 2 * kVecElems, 8, false, aligned16, exactVec, grid, 256, stream,
-                gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
-        } else {
-            dim3 grid(static_cast<unsigned int>(num_seqs));
-            DISPATCH_SCAN_ALIGN(weight_t, kVecElems, 16, false, aligned16, exactVec, grid, 512, stream,
-                gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
+        if (!launchedDecoupled) {
+            if (maxPaddedLen <= 512 * kVecElems) {
+                dim3 grid(static_cast<unsigned int>(num_seqs));
+                DISPATCH_SCAN_ALIGN(weight_t, kVecElems, 16, true, aligned16, exactVec, grid, 512, stream,
+                    gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
+            } else if ((maxPaddedLen <= 1024 * kVecElems) && (num_seqs < fullWaveBlocks)) {
+                dim3 grid(static_cast<unsigned int>(num_seqs));
+                DISPATCH_SCAN_ALIGN(weight_t, 2 * kVecElems, 16, true, aligned16, exactVec, grid, 512, stream,
+                    gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
+            } else if constexpr (sizeof(weight_t) == 4) {
+                dim3 grid(static_cast<unsigned int>(num_seqs));
+                DISPATCH_SCAN_ALIGN(weight_t, 2 * kVecElems, 8, false, aligned16, exactVec, grid, 256, stream,
+                    gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
+            } else if (output != nullptr) {
+                dim3 grid(static_cast<unsigned int>(num_seqs));
+                DISPATCH_SCAN_ALIGN(weight_t, 2 * kVecElems, 8, false, aligned16, exactVec, grid, 256, stream,
+                    gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
+            } else {
+                dim3 grid(static_cast<unsigned int>(num_seqs));
+                DISPATCH_SCAN_ALIGN(weight_t, kVecElems, 16, false, aligned16, exactVec, grid, 512, stream,
+                    gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
+            }
         }
     }
+
+    CUDA_CHECK(cudaGetLastError());
 }
 
-#define DISPATCH_WARPSCAN(gates, ...) \
-    if (gates.scalar_type() == at::ScalarType::BFloat16) { \
-        warpscan<__nv_bfloat16, at::BFloat16>(gates, __VA_ARGS__); \
-    } else if (gates.scalar_type() == at::ScalarType::Half) { \
-        warpscan<__half, at::Half>(gates, __VA_ARGS__); \
-    } else if (gates.scalar_type() == at::ScalarType::Float) { \
-        warpscan<float, float>(gates, __VA_ARGS__); \
-    } else { \
-        TORCH_CHECK(false && "Unsupported tensor dtype: expecting bfloat16, float16 or float32"); \
+static inline bool same_shape(
+    const torch::stable::Tensor& a,
+    const torch::stable::Tensor& b
+) {
+    if (a.dim() != b.dim()) {
+        return false;
     }
+    const auto a_sizes = a.sizes();
+    const auto b_sizes = b.sizes();
+    for (int64_t i = 0; i < a.dim(); ++i) {
+        if (a_sizes[i] != b_sizes[i]) {
+            return false;
+        }
+    }
+    return true;
+}
 
-at::Tensor
-warpscan_forward(const at::Tensor &gates, const at::Tensor &tokens, const at::Tensor &out, const bool reverse) {
-    TORCH_CHECK(tokens.is_cuda());
-    TORCH_CHECK(gates.is_cuda());
-    TORCH_CHECK(out.is_cuda());
-    TORCH_CHECK(tokens.is_contiguous());
-    TORCH_CHECK(gates.is_contiguous());
-    TORCH_CHECK(out.is_contiguous());
-    TORCH_CHECK(tokens.scalar_type() == gates.scalar_type());
-    TORCH_CHECK(tokens.scalar_type() == out.scalar_type());
-    TORCH_CHECK(tokens.sizes() == gates.sizes());
-    TORCH_CHECK(tokens.sizes() == out.sizes());
+#define DISPATCH_WARPSCAN(gates, ...)                                                              \
+    do {                                                                                           \
+        if ((gates).scalar_type() == torch::headeronly::ScalarType::BFloat16) {                    \
+            warpscan<__nv_bfloat16>((gates), __VA_ARGS__);                                         \
+        } else if ((gates).scalar_type() == torch::headeronly::ScalarType::Half) {                 \
+            warpscan<__half>((gates), __VA_ARGS__);                                                \
+        } else if ((gates).scalar_type() == torch::headeronly::ScalarType::Float) {                \
+            warpscan<float>((gates), __VA_ARGS__);                                                 \
+        } else {                                                                                   \
+            STD_TORCH_CHECK(                                                                       \
+                false,                                                                             \
+                "Unsupported tensor dtype: expecting bfloat16, float16 or float32"                 \
+            );                                                                                     \
+        }                                                                                          \
+    } while (0)
 
-    DISPATCH_WARPSCAN(gates, tokens, out, nullptr, nullptr, reverse);
+torch::stable::Tensor warp_forward(
+    const torch::stable::Tensor& gates,
+    const torch::stable::Tensor& tokens
+) {
+    STD_TORCH_CHECK(gates.is_cuda(), "gates must be a CUDA tensor");
+    STD_TORCH_CHECK(tokens.is_cuda(), "tokens must be a CUDA tensor");
+    STD_TORCH_CHECK(
+        gates.get_device_index() == tokens.get_device_index(),
+        "gates and tokens must be on the same CUDA device"
+    );
+    STD_TORCH_CHECK(
+        gates.scalar_type() == tokens.scalar_type(),
+        "gates and tokens must have the same dtype"
+    );
+    STD_TORCH_CHECK(gates.dim() == 3, "gates must be a 3D tensor of shape (B, C, T)");
+    STD_TORCH_CHECK(same_shape(gates, tokens), "gates and tokens must have the same shape");
+
+    torch::stable::accelerator::DeviceGuard guard(gates.get_device_index());
+
+    const torch::stable::Tensor gates_c = gates.is_contiguous()
+        ? gates
+        : torch::stable::contiguous(gates, torch::headeronly::MemoryFormat::Contiguous);
+    const torch::stable::Tensor tokens_c = tokens.is_contiguous()
+        ? tokens
+        : torch::stable::contiguous(tokens, torch::headeronly::MemoryFormat::Contiguous);
+
+    torch::stable::Tensor out = torch::stable::empty_like(tokens_c);
+    DISPATCH_WARPSCAN(gates_c, tokens_c, out, nullptr, nullptr, false);
     return out;
 }
 
-void
-warpscan_backward(const at::Tensor &gates, const at::Tensor &output, const at::Tensor &outGrad, const at::Tensor& gateGradOut, const at::Tensor& tokenGradOut) {
-    TORCH_CHECK(gates.is_cuda());
-    TORCH_CHECK(output.is_cuda());
-    TORCH_CHECK(outGrad.is_cuda());
-    TORCH_CHECK(gateGradOut.is_cuda());
-    TORCH_CHECK(tokenGradOut.is_cuda());
-    TORCH_CHECK(gates.is_contiguous());
-    TORCH_CHECK(output.is_contiguous());
-    TORCH_CHECK(outGrad.is_contiguous());
-    TORCH_CHECK(gateGradOut.is_contiguous());
-    TORCH_CHECK(tokenGradOut.is_contiguous());
-    TORCH_CHECK(gates.scalar_type() == output.scalar_type());
-    TORCH_CHECK(gates.scalar_type() == outGrad.scalar_type());
-    TORCH_CHECK(gates.scalar_type() == gateGradOut.scalar_type());
-    TORCH_CHECK(gates.scalar_type() == tokenGradOut.scalar_type());
-    TORCH_CHECK(gates.sizes() == output.sizes());
-    TORCH_CHECK(gates.sizes() == outGrad.sizes());
-    TORCH_CHECK(gates.sizes() == gateGradOut.sizes());
-    TORCH_CHECK(gates.sizes() == tokenGradOut.sizes());
+std::tuple<torch::stable::Tensor, torch::stable::Tensor> warp_backward(
+    const torch::stable::Tensor& states,
+    const torch::stable::Tensor& gates,
+    const torch::stable::Tensor& grad_output
+) {
+    STD_TORCH_CHECK(states.is_cuda(), "states must be a CUDA tensor");
+    STD_TORCH_CHECK(gates.is_cuda(), "gates must be a CUDA tensor");
+    STD_TORCH_CHECK(grad_output.is_cuda(), "grad_output must be a CUDA tensor");
+    STD_TORCH_CHECK(
+        states.get_device_index() == gates.get_device_index() &&
+        states.get_device_index() == grad_output.get_device_index(),
+        "states, gates, and grad_output must be on the same CUDA device"
+    );
+    STD_TORCH_CHECK(
+        states.scalar_type() == gates.scalar_type() &&
+        states.scalar_type() == grad_output.scalar_type(),
+        "states, gates, and grad_output must have the same dtype"
+    );
+    STD_TORCH_CHECK(states.dim() == 3, "states must be a 3D tensor of shape (B, C, T)");
+    STD_TORCH_CHECK(
+        same_shape(states, gates) && same_shape(states, grad_output),
+        "states, gates, and grad_output must have the same shape"
+    );
 
-    DISPATCH_WARPSCAN(gates, outGrad, tokenGradOut, output.data_ptr(), gateGradOut.data_ptr(), true);
+    torch::stable::accelerator::DeviceGuard guard(gates.get_device_index());
+
+    const torch::stable::Tensor states_c = states.is_contiguous()
+        ? states
+        : torch::stable::contiguous(states, torch::headeronly::MemoryFormat::Contiguous);
+    const torch::stable::Tensor gates_c = gates.is_contiguous()
+        ? gates
+        : torch::stable::contiguous(gates, torch::headeronly::MemoryFormat::Contiguous);
+    const torch::stable::Tensor grad_output_c = grad_output.is_contiguous()
+        ? grad_output
+        : torch::stable::contiguous(grad_output, torch::headeronly::MemoryFormat::Contiguous);
+
+    torch::stable::Tensor d_gates = torch::stable::empty_like(gates_c);
+    torch::stable::Tensor d_tokens = torch::stable::empty_like(states_c);
+    DISPATCH_WARPSCAN(
+        gates_c,
+        grad_output_c,
+        d_tokens,
+        states_c.data_ptr(),
+        d_gates.data_ptr(),
+        true
+    );
+    return std::make_tuple(d_gates, d_tokens);
+}
+
+STABLE_TORCH_LIBRARY_FRAGMENT(accelerated_scan, m) {
+    m.def("warp_forward(Tensor gates, Tensor tokens) -> Tensor");
+    m.def("warp_backward(Tensor states, Tensor gates, Tensor grad_output) -> (Tensor, Tensor)");
+}
+
+STABLE_TORCH_LIBRARY_IMPL(accelerated_scan, CUDA, m) {
+    m.impl("warp_forward", TORCH_BOX(&warp_forward));
+    m.impl("warp_backward", TORCH_BOX(&warp_backward));
 }

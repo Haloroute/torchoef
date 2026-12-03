@@ -1,0 +1,408 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-tag:
+    name: Verify tag matches package version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches setup.py BASE_VERSION
+        id: check
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import ast, os, pathlib, sys
+
+          tree = ast.parse(pathlib.Path("setup.py").read_text(encoding="utf-8"))
+          base_version = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "BASE_VERSION":
+                          base_version = ast.literal_eval(node.value)
+                          break
+
+          if not isinstance(base_version, str) or not base_version:
+              sys.exit("ERROR: Could not read BASE_VERSION string from setup.py")
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected_tag = f"v{base_version}"
+          if tag != expected_tag:
+              sys.exit(
+                  f"ERROR: Git tag {tag!r} does not match setup.py BASE_VERSION={base_version!r} "
+                  f"(expected tag {expected_tag!r})."
+              )
+
+          print(f"Verified tag {tag} matches BASE_VERSION={base_version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={base_version}\n")
+          PY
+
+  build-pure:
+    name: Build pure-Python wheel & sdist
+    needs: check-tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Build sdist and py3-none-any wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+
+      - name: Verify pure-Python artifacts
+        env:
+          EXPECTED_VERSION: ${{ needs.check-tag.outputs.version }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, tarfile, zipfile
+
+          ver = os.environ["EXPECTED_VERSION"]
+          whl = pathlib.Path(f"dist/torchoef-{ver}-py3-none-any.whl")
+          sdist = pathlib.Path(f"dist/torchoef-{ver}.tar.gz")
+          assert whl.is_file(), f"Missing expected wheel: {whl}"
+          assert sdist.is_file(), f"Missing expected sdist: {sdist}"
+
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+          assert not any("csrc/" in n for n in names), f"csrc/ leaked into pure wheel: {names}"
+          assert not any("_C" in pathlib.Path(n).name for n in names), f"_C leaked into pure wheel: {names}"
+
+          with tarfile.open(sdist, "r:gz") as tf:
+              sdist_names = tf.getnames()
+          assert any(n.endswith("torchoef/csrc/module.cpp") for n in sdist_names), "module.cpp missing from sdist"
+          assert any(n.endswith("torchoef/csrc/warp.cu") for n in sdist_names), "warp.cu missing from sdist"
+          print(f"Verified {whl.name} and {sdist.name}")
+          PY
+
+      - name: Smoke-test pure wheel on CPU
+        env:
+          EXPECTED_VERSION: ${{ needs.check-tag.outputs.version }}
+        run: |
+          python -m venv /tmp/venv-pure
+          /tmp/venv-pure/bin/pip install --no-cache-dir --upgrade pip
+          /tmp/venv-pure/bin/pip install --no-cache-dir "torch>=2.10.0" --index-url https://download.pytorch.org/whl/cpu
+          /tmp/venv-pure/bin/pip install --no-cache-dir "pytest>=8.0"
+          /tmp/venv-pure/bin/pip install --no-deps "dist/torchoef-${EXPECTED_VERSION}-py3-none-any.whl"
+
+          cd /tmp
+          /tmp/venv-pure/bin/python - <<'PY'
+          import os, pathlib, torchoef
+          from torchoef import OneEuroFilter
+
+          pkg_path = pathlib.Path(torchoef.__file__).resolve()
+          workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          assert not pkg_path.is_relative_to(workspace), f"Imported from repo instead of wheel: {pkg_path}"
+
+          try:
+              OneEuroFilter(backend="cuda")
+          except RuntimeError as exc:
+              assert "--extra-index-url" in str(exc), f"Unexpected CUDA error: {exc}"
+          else:
+              raise AssertionError("Expected RuntimeError when requesting backend='cuda' on pure wheel")
+          print(f"Verified pure wheel install at {pkg_path}")
+          PY
+
+          PYTHONPATH="$GITHUB_WORKSPACE/tests" /tmp/venv-pure/bin/pytest \
+            -c "$GITHUB_WORKSPACE/pyproject.toml" \
+            -o pythonpath="" \
+            -m "not cuda and not triton" \
+            "$GITHUB_WORKSPACE/tests"
+
+      - name: Upload pure-Python artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-pure
+          path: dist/*
+          if-no-files-found: error
+
+  build-cuda-linux:
+    name: Build CUDA wheel (Linux ${{ matrix.cuda_tag }})
+    needs: check-tag
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - cuda_tag: cu12
+            builder_image: pytorch/manylinux2_28-builder:cuda12.6
+            torch_index: https://download.pytorch.org/whl/cu126
+            arch_list: "5.0;6.0;7.0;7.5;8.0;8.6;8.9;9.0+PTX"
+          - cuda_tag: cu13
+            builder_image: pytorch/manylinux2_28-builder:cuda13.0
+            torch_index: https://download.pytorch.org/whl/cu130
+            arch_list: "7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Build and audit manylinux CUDA wheel
+        env:
+          EXPECTED_VERSION: ${{ needs.check-tag.outputs.version }}
+          TORCHOEF_CUDA_TAG: ${{ matrix.cuda_tag }}
+          TORCH_CUDA_ARCH_LIST: ${{ matrix.arch_list }}
+          TORCH_INDEX: ${{ matrix.torch_index }}
+          BUILDER_IMAGE: ${{ matrix.builder_image }}
+        run: |
+          mkdir -p wheelhouse
+          docker run --rm -i \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            -e EXPECTED_VERSION \
+            -e TORCHOEF_CUDA_TAG \
+            -e TORCH_CUDA_ARCH_LIST \
+            -e TORCH_INDEX \
+            -e CUDA_HOME=/usr/local/cuda \
+            -e MAX_JOBS=4 \
+            "$BUILDER_IMAGE" \
+            bash -euxo pipefail <<'EOF'
+          export PATH="/usr/local/cuda/bin:$PATH"
+          nvcc --version
+
+          PY=/opt/python/cp310-cp310/bin/python
+          AUDITWHEEL=/opt/python/cp310-cp310/bin/auditwheel
+
+          "$PY" -m pip install --no-cache-dir --upgrade pip wheel "setuptools>=77.0.3" ninja auditwheel
+          "$PY" -m pip install --no-cache-dir "torch>=2.10.0" --index-url "$TORCH_INDEX"
+
+          mkdir -p /tmp/raw_wheels
+          "$PY" -m pip wheel /workspace --no-build-isolation --no-deps -w /tmp/raw_wheels
+
+          "$AUDITWHEEL" repair /tmp/raw_wheels/*.whl \
+            --plat manylinux_2_28_x86_64 \
+            --exclude "libcudart.so*" \
+            --exclude "libcuda.so*" \
+            --exclude "libtorch*.so*" \
+            --exclude "libc10*.so*" \
+            --exclude "libnvrtc*.so*" \
+            --exclude "libnvToolsExt*.so*" \
+            -w /workspace/wheelhouse
+
+          EXPECTED_WHL="/workspace/wheelhouse/torchoef-${EXPECTED_VERSION}+${TORCHOEF_CUDA_TAG}-cp310-abi3-manylinux_2_28_x86_64.whl"
+          test -f "$EXPECTED_WHL"
+
+          "$PY" -c "import pathlib, sys, zipfile; whl = pathlib.Path(sys.argv[1]); names = zipfile.ZipFile(whl).namelist(); assert 'torchoef/_C.abi3.so' in names, f'Missing torchoef/_C.abi3.so in {names}'; assert not any('csrc/' in n for n in names), f'csrc/ leaked into wheel: {names}'; print(f'Verified wheel contents: {whl.name}')" "$EXPECTED_WHL"
+
+          "$PY" -m pip install --no-deps "$EXPECTED_WHL"
+          cd /tmp
+          "$PY" -c "import torch, torchoef, torchoef._C; from torchoef.accelerated_scan.warp import warp_forward, warp_backward; print(torchoef._C.__file__)"
+          EOF
+
+      - name: Upload Linux CUDA wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-cuda-linux-${{ matrix.cuda_tag }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  build-cuda-windows:
+    name: Build CUDA wheel (Windows ${{ matrix.cuda_tag }})
+    needs: check-tag
+    runs-on: windows-2022
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - cuda_tag: cu12
+            cuda_version: "12.6.3"
+            cuda_subpackages: '["nvcc", "cudart"]'
+            torch_index: https://download.pytorch.org/whl/cu126
+            arch_list: "5.0;6.0;7.0;7.5;8.0;8.6;8.9;9.0+PTX"
+          - cuda_tag: cu13
+            cuda_version: "13.0.1"
+            cuda_subpackages: '["nvcc", "cudart", "crt"]'
+            torch_index: https://download.pytorch.org/whl/cu130
+            arch_list: "7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          architecture: x64
+
+      - name: Set up MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA Toolkit ${{ matrix.cuda_version }}
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ matrix.cuda_version }}
+          method: network
+          sub-packages: ${{ matrix.cuda_subpackages }}
+
+      - name: Install build dependencies and PyTorch
+        shell: pwsh
+        run: |
+          nvcc --version
+          python -m pip install --no-cache-dir --upgrade pip wheel "setuptools>=77.0.3" ninja
+          python -m pip install --no-cache-dir "torch>=2.10.0" --index-url "${{ matrix.torch_index }}"
+
+      - name: Build Windows CUDA wheel
+        shell: pwsh
+        env:
+          TORCHOEF_CUDA_TAG: ${{ matrix.cuda_tag }}
+          TORCH_CUDA_ARCH_LIST: ${{ matrix.arch_list }}
+          DISTUTILS_USE_SDK: "1"
+          MSSdk: "1"
+          MAX_JOBS: "4"
+        run: |
+          $env:CUDA_HOME = $env:CUDA_PATH
+          python -m pip wheel . --no-build-isolation --no-deps -w wheelhouse
+
+      - name: Verify Windows CUDA wheel
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.check-tag.outputs.version }}
+          TORCHOEF_CUDA_TAG: ${{ matrix.cuda_tag }}
+        run: |
+          $whl = "wheelhouse\torchoef-$env:EXPECTED_VERSION+$env:TORCHOEF_CUDA_TAG-cp310-abi3-win_amd64.whl"
+          if (-not (Test-Path $whl)) {
+            throw "Missing expected wheel: $whl"
+          }
+          python -c "import pathlib, sys, zipfile; whl = pathlib.Path(sys.argv[1]); names = zipfile.ZipFile(whl).namelist(); assert any(n.startswith('torchoef/_C') and n.endswith('.pyd') for n in names), f'Missing torchoef/_C*.pyd in {names}'; assert not any('csrc/' in n for n in names), f'csrc/ leaked into wheel: {names}'; print(f'Verified wheel contents: {whl.name}')" $whl
+
+          python -m pip install --no-deps $whl
+          Push-Location $env:TEMP
+          python -c "import torch, torchoef, torchoef._C; from torchoef.accelerated_scan.warp import warp_forward, warp_backward; print(torchoef._C.__file__)"
+          Pop-Location
+
+      - name: Upload Windows CUDA wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-cuda-windows-${{ matrix.cuda_tag }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish pure-Python wheel & sdist to PyPI
+    needs:
+      - check-tag
+      - build-pure
+      - build-cuda-linux
+      - build-cuda-windows
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download pure-Python artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-pure
+          path: dist
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  publish-release:
+    name: Create GitHub Release with all 5 wheels
+    needs:
+      - check-tag
+      - build-pure
+      - build-cuda-linux
+      - build-cuda-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify all 5 wheels and sdist are present
+        env:
+          EXPECTED_VERSION: ${{ needs.check-tag.outputs.version }}
+        run: |
+          ls -la release-assets
+          test -f "release-assets/torchoef-${EXPECTED_VERSION}-py3-none-any.whl"
+          test -f "release-assets/torchoef-${EXPECTED_VERSION}.tar.gz"
+          test -f "release-assets/torchoef-${EXPECTED_VERSION}+cu12-cp310-abi3-manylinux_2_28_x86_64.whl"
+          test -f "release-assets/torchoef-${EXPECTED_VERSION}+cu13-cp310-abi3-manylinux_2_28_x86_64.whl"
+          test -f "release-assets/torchoef-${EXPECTED_VERSION}+cu12-cp310-abi3-win_amd64.whl"
+          test -f "release-assets/torchoef-${EXPECTED_VERSION}+cu13-cp310-abi3-win_amd64.whl"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
+
+  publish-pages:
+    name: Update GitHub Pages PEP 503 wheel index
+    needs:
+      - publish-release
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Generate PEP 503 wheel index
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/generate_wheel_index.py \
+            --repo "${{ github.repository }}" \
+            --output _site \
+            --expect-tag "${{ github.ref_name }}" \
+            --require-wheels
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

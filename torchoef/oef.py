@@ -1,5 +1,4 @@
-import torch
-
+import importlib.util, sys, torch
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -17,14 +16,43 @@ def _load_scan_fn(backend: Literal["torch", "cuda", "triton"]) -> Callable[[Tens
         try:
             from .accelerated_scan.scalar import scan
             return scan
+        except ModuleNotFoundError as e:
+            if e.name == "triton" or (e.name and e.name.startswith("triton.")):
+                if sys.platform == "win32":
+                    raise RuntimeError(
+                        "Backend 'triton' is not available because 'triton' is not installed. "
+                        "On Windows, install it with: pip install triton-windows"
+                    ) from e
+                raise RuntimeError(
+                    "Backend 'triton' is not available because 'triton' is not installed. "
+                    "On Linux, it is normally bundled with CUDA builds of PyTorch (or install it with: pip install triton)."
+                ) from e
+            raise RuntimeError(f"Backend 'triton' failed to import: {e}") from e
         except Exception as e:
-            raise RuntimeError("Backend 'triton' is not available.") from e
+            raise RuntimeError(f"Backend 'triton' failed to initialize: {e}") from e
     if backend == "cuda":
         try:
             from .accelerated_scan.warp import scan
             return scan
+        except (ImportError, OSError) as e:
+            cuda_ver = torch.version.cuda or "None (CPU-only PyTorch)"
+            ext_name = f"{__package__}._C" if __package__ else "torchoef._C"
+            if importlib.util.find_spec(ext_name) is None:
+                raise RuntimeError(
+                    "Backend 'cuda' is not available because the pre-built CUDA extension ('torchoef._C') "
+                    "is not installed. Reinstall 'torchoef' with --extra-index-url pointing to the CUDA wheel index "
+                    "matching your PyTorch CUDA major version "
+                    "(https://haloroute.github.io/torchoef/whl/cu12/ for CUDA 12.6+ or "
+                    "https://haloroute.github.io/torchoef/whl/cu13/ for CUDA 13.0+; "
+                    f"detected torch.version.cuda={cuda_ver})."
+                ) from e
+            raise RuntimeError(
+                f"Backend 'cuda' failed to load the compiled CUDA extension ('torchoef._C'): {e}. "
+                "Ensure the installed 'torchoef' CUDA wheel (+cu12 vs +cu13) matches your PyTorch CUDA runtime "
+                f"(detected torch.version.cuda={cuda_ver})."
+            ) from e
         except Exception as e:
-            raise RuntimeError("Backend 'cuda' is not available.") from e
+            raise RuntimeError(f"Backend 'cuda' failed to initialize: {e}") from e
     raise ValueError(f'The backend argument must be in ["torch", "cuda", "triton"], got {backend!r}.')
 
 

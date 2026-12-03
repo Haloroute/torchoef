@@ -1,88 +1,36 @@
-from pathlib import Path
-
 import torch
+
+from .. import _C  # noqa: F401
 from torch import Tensor
-from torch.library import custom_op
-from torch.utils.cpp_extension import load_inline
+from torch.library import register_autograd, register_fake
 
-cuda_source = (Path(__file__).parent / 'warp.cuh').read_text()
 
-cpp_source = """
-at::Tensor warpscan_forward(const at::Tensor &gates, const at::Tensor &tokens, const at::Tensor &out, const bool reverse);
-void warpscan_backward(const at::Tensor &gates, const at::Tensor &output, const at::Tensor &outGrad, const at::Tensor& gateGradOut, const at::Tensor& valueGradOut);
-"""
+warp_forward = torch.ops.accelerated_scan.warp_forward
+warp_backward = torch.ops.accelerated_scan.warp_backward
 
-module = load_inline(
-    name='warpscan',
-    cpp_sources=[cpp_source],
-    cuda_sources=[cuda_source],
-    functions=['warpscan_forward', 'warpscan_backward'],
-    verbose=False,
-    extra_cuda_cflags=[
-        "-O3",
-        "--ptxas-options=-v",
-        "-lineinfo",
-        "--fmad", "false",
-        "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
-        "-U__CUDA_NO_BFLOAT16_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
-    ]
-)
-warpscan_forward = module.warpscan_forward
-warpscan_backward = module.warpscan_backward
-
-@custom_op("accelerated_scan::warp_forward", mutates_args=())
-def warp_forward(gates: Tensor, tokens: Tensor) -> Tensor:
-    torch._check(gates.shape == tokens.shape)
-    torch._check(gates.device == tokens.device)
-    torch._check(gates.is_cuda); torch._check(tokens.is_cuda)
-    torch._check(gates.dtype == tokens.dtype)
-
-    gates = gates.contiguous()
-    tokens = tokens.contiguous()
-
-    output = torch.empty_like(tokens)
-    warpscan_forward(gates, tokens, output, False)
-
-    return output
-
-@warp_forward.register_fake
+@register_fake("accelerated_scan::warp_forward")
 def _(gates: Tensor, tokens: Tensor) -> Tensor:
+    torch._check(gates.ndim == 3); torch._check(tokens.ndim == 3)
     torch._check(gates.shape == tokens.shape)
     torch._check(gates.device == tokens.device)
     torch._check(gates.is_cuda); torch._check(tokens.is_cuda)
     torch._check(gates.dtype == tokens.dtype)
+    torch._check(gates.dtype in (torch.float16, torch.bfloat16, torch.float32))
 
     return torch.empty_like(tokens, memory_format=torch.contiguous_format)
 
-# backward scan is a padded reverse scan
-# See https://arxiv.org/abs/1709.04057 Section 2.2
-@custom_op("accelerated_scan::warp_backward", mutates_args=())
-def warp_backward(states: Tensor, gates: Tensor, grad_output: Tensor) -> tuple[Tensor, Tensor]:
-    torch._check(states.shape == gates.shape)
-    torch._check(states.device == gates.device)
-    torch._check(states.is_cuda); torch._check(gates.is_cuda)
-    torch._check(states.dtype == gates.dtype)
-
-    grad_output = grad_output.contiguous()
-    states = states.contiguous()
-    gates = gates.contiguous()
-
-    d_gates = torch.empty_like(gates)
-    d_tokens = torch.empty_like(states)
-    warpscan_backward(gates, states, grad_output, d_gates, d_tokens)
-
-    return d_gates, d_tokens
-
-@warp_backward.register_fake
+@register_fake("accelerated_scan::warp_backward")
 def _(states: Tensor, gates: Tensor, grad_output: Tensor) -> tuple[Tensor, Tensor]:
-    torch._check(states.shape == gates.shape)
-    torch._check(states.device == gates.device)
-    torch._check(states.is_cuda); torch._check(gates.is_cuda)
-    torch._check(states.dtype == gates.dtype)
+    torch._check(states.ndim == 3); torch._check(gates.ndim == 3); torch._check(grad_output.ndim == 3)
+    torch._check(states.shape == gates.shape); torch._check(states.shape == grad_output.shape)
+    torch._check(states.device == gates.device); torch._check(states.device == grad_output.device)
+    torch._check(states.is_cuda); torch._check(gates.is_cuda); torch._check(grad_output.is_cuda)
+    torch._check(states.dtype == gates.dtype); torch._check(states.dtype == grad_output.dtype)
+    torch._check(states.dtype in (torch.float16, torch.bfloat16, torch.float32))
 
     return (
-        torch.empty_like(states, memory_format=torch.contiguous_format),
         torch.empty_like(gates, memory_format=torch.contiguous_format),
+        torch.empty_like(states, memory_format=torch.contiguous_format),
     )
 
 def _setup_context(ctx, inputs, output):
@@ -93,7 +41,7 @@ def _backward(ctx, grad_output):
     states, gates = ctx.saved_tensors
     return warp_backward(states, gates, grad_output)
 
-warp_forward.register_autograd(_backward, setup_context=_setup_context)
+register_autograd("accelerated_scan::warp_forward", _backward, setup_context=_setup_context)
 
 
 def scan(gates: Tensor, tokens: Tensor) -> Tensor:

@@ -1,6 +1,6 @@
 [project]
 name = "torchoef"
-version = "0.1.0"
+dynamic = ["version"]
 license = "MIT"
 license-files = ["LICENSE"]
 description = "Differentiable parallel One-Euro filter for PyTorch using fixed-point iteration and associative scans."
@@ -10,12 +10,29 @@ authors = [
 ]
 requires-python = ">=3.10"
 dependencies = [
-    "torch>=2.9.0",
+    "torch>=2.10.0",
+]
+
+[dependency-groups]
+test = [
+    "pytest>=8.0",
 ]
 
 [build-system]
-requires = ["uv_build>=0.13.9,<0.14.0"]
-build-backend = "uv_build"
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
 
-[tool.uv.build-backend]
-module-root = ""
+[tool.setuptools.packages.find]
+include = ["torchoef*"]
+exclude = ["torchoef.csrc*"]
+
+[tool.setuptools.exclude-package-data]
+torchoef = ["csrc/*", "csrc/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "cuda: tests requiring a CUDA GPU and the compiled torchoef._C extension",
+    "triton: tests requiring a CUDA GPU and Triton",
+]
