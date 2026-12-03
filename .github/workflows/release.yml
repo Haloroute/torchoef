@@ -143,7 +143,7 @@ jobs:
     needs: check-tag
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - cuda_tag: cu12
@@ -197,6 +197,7 @@ jobs:
 
           "$AUDITWHEEL" repair /tmp/raw_wheels/*.whl \
             --plat manylinux_2_28_x86_64 \
+            --only-plat \
             --exclude "libcudart.so*" \
             --exclude "libcuda.so*" \
             --exclude "libtorch*.so*" \
@@ -227,7 +228,7 @@ jobs:
     needs: check-tag
     runs-on: windows-2022
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - cuda_tag: cu12
@@ -237,7 +238,7 @@ jobs:
             arch_list: "5.0;6.0;7.0;7.5;8.0;8.6;8.9;9.0+PTX"
           - cuda_tag: cu13
             cuda_version: "13.0.1"
-            cuda_subpackages: '["nvcc", "cudart", "crt"]'
+            cuda_subpackages: '["nvcc", "nvvm", "crt", "cudart"]'
             torch_index: https://download.pytorch.org/whl/cu130
             arch_list: "7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX"
     steps:
@@ -266,6 +267,9 @@ jobs:
         shell: pwsh
         run: |
           nvcc --version
+          if (-not (Test-Path "$env:CUDA_PATH\nvvm\bin\cicc.exe")) {
+            throw "Missing cicc.exe under $env:CUDA_PATH\nvvm\bin"
+          }
           python -m pip install --no-cache-dir --upgrade pip wheel "setuptools>=77.0.3" ninja
           python -m pip install --no-cache-dir "torch>=2.10.0" --index-url "${{ matrix.torch_index }}"
 
