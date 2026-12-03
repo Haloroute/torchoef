@@ -41,7 +41,9 @@ def _load_scan_fn(backend: Literal["torch", "cuda", "triton"]) -> Callable[[Tens
                 raise RuntimeError(
                     "Backend 'cuda' is not available because the pre-built CUDA extension ('torchoef._C') "
                     "is not installed. Reinstall 'torchoef' with --extra-index-url pointing to the CUDA wheel index "
-                    f"matching your PyTorch CUDA major version (/whl/cu12/ for CUDA 12.6+ or /whl/cu13/ for CUDA 13.0+; "
+                    "matching your PyTorch CUDA major version "
+                    "(https://haloroute.github.io/torchoef/whl/cu12/ for CUDA 12.6+ or "
+                    "https://haloroute.github.io/torchoef/whl/cu13/ for CUDA 13.0+; "
                     f"detected torch.version.cuda={cuda_ver})."
                 ) from e
             raise RuntimeError(
