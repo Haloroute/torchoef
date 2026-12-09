@@ -205,7 +205,7 @@ class OneEuroFilter(nn.Module):
     def forward(
         self,
         signal: Tensor, # (N, C, T)
-        mask: Tensor, # (N, T), (N, 1, T), or (N, C, T)
+        mask: Tensor, # (N, T) or (N, C, T)
         timeline: Tensor, # (N, T)
         f_min: Tensor, # (C,)
         beta: Tensor, # (C,)
@@ -217,7 +217,7 @@ class OneEuroFilter(nn.Module):
             signal (Tensor):
                 Tensor contains input signal to be filtered. Shape (N, C, T).
             mask (Tensor):
-                Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T), (N, 1, T), or (N, C, T).
+                Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T) or (N, C, T).
             timeline (Tensor):
                 Tensor contains the timepoint of each frame. Must be in ascending order. Shape (N, T).
             f_min (Tensor):
@@ -305,7 +305,7 @@ class OneEuroFilterModule(nn.Module):
             signal (Tensor):
                 Tensor contains input signal to be filtered. Shape (N, C, T).
             mask (Tensor):
-                Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T), (N, 1, T), or (N, C, T).
+                Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T) or (N, C, T).
             timeline (Tensor):
                 Tensor contains the timepoint of each frame. Must be in ascending order. Shape (N, T).
 
