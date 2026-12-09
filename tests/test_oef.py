@@ -392,3 +392,202 @@ def test_oef_invalid_constructor_arguments() -> None:
         OneEuroFilterModule(n_channels=3, n_loops=0)
     with pytest.raises(AssertionError):
         OneEuroFilterModule(n_channels=3, backend="unknown")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("backend,device", ALL_BACKEND_PARAMS)
+def test_oef_per_channel_mask_matches_true_sequential_filter(backend: str, device: str) -> None:
+    # Plain-English purpose:
+    #   When different channels have independent dropout patterns (e.g., individual
+    #   skeleton joints or sensor axes losing tracking at different frames), a 3D
+    #   `(N, C, T)` mask must filter each channel strictly according to its own valid
+    #   frames without leaking masked values or timestamps across channels.
+    # Tensors:
+    #   - signal: shape (2, 4, 28), dtype float32 on `device`, 1.5 Hz sine wave + 0.2 * N(0, 1)
+    #     jitter (seed=1011), with masked entries poisoned with `999.0`.
+    #   - mask: shape (2, 4, 28), dtype bool on `device`, heterogeneous per-channel patterns:
+    #     (0, 0) has leading/interior/trailing gaps [4..11] & [17..23],
+    #     (0, 1) has a single valid frame at index 12,
+    #     (0, 2) is all False, (0, 3) is all True,
+    #     (1, 0) has an interior gap [8..13], (1, 1) has valid [7..19],
+    #     (1, 2) has sparse valid frames [2, 9, 10, 21], (1, 3) is all False.
+    #   - timeline: shape (2, 28), dtype float32 on `device`, `torch.linspace(0.0, 2.0, 28)`
+    #     expanded to (2, 28).
+    #   - f_min, beta, f_d: shape (4,), dtype float32 on `device`, `beta` set to 0.1,
+    #     `f_min` in [0.5, 2.0], `f_d` in [0.8, 2.5] (seed=1011).
+    signal, _, timeline, f_min, _, f_d = _make_oef_inputs(2, 4, 28, device=device, seed=1011)
+    beta = torch.full((4,), 0.1, dtype=torch.float32, device=device)
+
+    mask = torch.zeros((2, 4, 28), dtype=torch.bool, device=device)
+    mask[0, 0, 4:12] = True
+    mask[0, 0, 17:24] = True
+    mask[0, 1, 12] = True
+    # mask[0, 2, :] stays all False
+    mask[0, 3, :] = True
+
+    mask[1, 0, :] = True
+    mask[1, 0, 8:14] = False
+    mask[1, 1, 7:20] = True
+    mask[1, 2, [2, 9, 10, 21]] = True
+    # mask[1, 3, :] stays all False
+
+    # Poison masked entries to verify they never leak into valid outputs
+    signal = torch.where(mask, signal, torch.full_like(signal, 999.0))
+
+    oef = OneEuroFilter(n_loops=8, backend=backend)
+    actual = oef(signal, mask, timeline, f_min, beta, f_d)
+    expected = sequential_true_oef_ref(signal, mask, timeline, f_min, beta, f_d, eps=oef.eps)
+
+    assert torch.isfinite(actual).all()
+    # All-masked channels must remain identically zero
+    torch.testing.assert_close(actual[0, 2], torch.zeros_like(actual[0, 2]), atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(actual[1, 3], torch.zeros_like(actual[1, 3]), atol=1e-6, rtol=0.0)
+    # Leading masked frames before first valid frame must remain zero
+    torch.testing.assert_close(actual[0, 0, :4], torch.zeros_like(actual[0, 0, :4]), atol=1e-6, rtol=0.0)
+    # Single valid frame must hold its value forward across trailing masks
+    torch.testing.assert_close(
+        actual[0, 1, 12:],
+        signal[0, 1, 12:13].expand(16),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    torch.testing.assert_close(
+        actual.detach().to(device="cpu", dtype=torch.float64),
+        expected,
+        atol=1e-3,
+        rtol=1e-3,
+    )
+
+    # Expanding a shared 2D mask to 3D (N, C, T) must match the 2D mask path exactly
+    mask_2d = mask[:, 0, :].contiguous()
+    out_2d = oef(signal, mask_2d, timeline, f_min, beta, f_d)
+    out_3d_shared = oef(signal, mask_2d.unsqueeze(1).expand_as(signal), timeline, f_min, beta, f_d)
+    torch.testing.assert_close(out_3d_shared, out_2d, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("backend,device", ALL_BACKEND_PARAMS)
+def test_oef_per_channel_mask_learnable_module_training_step(backend: str, device: str) -> None:
+    # Plain-English purpose:
+    #   Verify that `OneEuroFilterModule` trains cleanly with a per-channel 3D `(N, C, T)`
+    #   mask: all learnable parameters (`f_min`, `beta`, `f_d`) and the input signal receive
+    #   finite, non-zero gradients and update after an optimizer step.
+    # Tensors:
+    #   - signal: shape (2, 4, 64), dtype float32 on `device`, 1.5 Hz sine wave + 0.2 * N(0, 1)
+    #     noise (seed=1012), with `requires_grad=True`.
+    #   - mask: shape (2, 4, 64), dtype bool on `device`, with distinct masked intervals per
+    #     channel.
+    #   - timeline: shape (2, 64), dtype float32 on `device`, `torch.linspace(0.0, 2.0, 64)`
+    #     expanded to (2, 64).
+    #   - target: shape (2, 4, 64), dtype float32 on `device`, clean 1.5 Hz sine wave.
+    signal, _, timeline, _, _, _ = _make_oef_inputs(2, 4, 64, device=device, seed=1012)
+    mask = torch.ones((2, 4, 64), dtype=torch.bool, device=device)
+    mask[:, 0, :6] = False
+    mask[:, 1, 15:25] = False
+    mask[:, 2, 45:] = False
+    mask[1, 3, 20:30] = False
+
+    signal.requires_grad_(True)
+    target = torch.sin(2.0 * torch.pi * 1.5 * timeline).unsqueeze(1).expand_as(signal)
+
+    mod = OneEuroFilterModule(n_channels=4, n_loops=4, backend=backend).to(device)
+    opt = torch.optim.Adam(mod.parameters(), lr=1e-2)
+
+    before = [p.detach().clone() for p in mod.parameters()]
+    pred = mod(signal, mask, timeline)
+    loss = torch.nn.functional.mse_loss(pred[mask], target[mask])
+    loss.backward()
+
+    assert signal.grad is not None and torch.isfinite(signal.grad).all()
+    for name, p in mod.named_parameters():
+        assert p.grad is not None, f"Missing gradient for {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite gradient for {name}"
+        assert p.grad.abs().sum().item() > 0.0, f"Zero gradient for {name}"
+
+    opt.step()
+    for prev, curr in zip(before, mod.parameters()):
+        assert not torch.equal(prev, curr.detach())
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA GPU required for cross-backend parity")
+def test_oef_per_channel_mask_cross_backend_parity_forward_and_backward() -> None:
+    # Plain-English purpose:
+    #   Check that all available GPU backends (`torch`, `triton`, and `cuda`) compute
+    #   virtually identical forward outputs and backward gradients when given a
+    #   heterogeneous per-channel 3D `(N, C, T)` mask.
+    # Tensors:
+    #   - signal: shape (2, 4, 150), dtype float32 on CUDA, 1.5 Hz sine wave + 0.2 * N(0, 1)
+    #     noise (seed=1013), cloned with `requires_grad=True` per backend.
+    #   - mask: shape (2, 4, 150), dtype bool on CUDA, per-channel gaps and an all-masked
+    #     channel (batch 1, channel 3).
+    #   - timeline: shape (2, 150), dtype float32 on CUDA, `torch.linspace(0.0, 2.0, 150)`
+    #     expanded to (2, 150).
+    #   - f_min, beta, f_d: shape (4,), dtype float32 on CUDA (seed=1013), cloned with
+    #     `requires_grad=True` per backend.
+    #   - grad_output: shape (2, 4, 150), dtype float32 on CUDA, standard normal N(0, 1)
+    #     (seed=1014).
+    backends = ["torch"]
+    if TRITON_AVAILABLE:
+        backends.append("triton")
+    if CUDA_EXT_AVAILABLE:
+        backends.append("cuda")
+    if len(backends) < 2:
+        pytest.skip("Need at least two CUDA-capable backends to test parity")
+
+    signal, _, timeline, f_min, beta, f_d = _make_oef_inputs(2, 4, 150, device="cuda", seed=1013)
+    mask = torch.ones((2, 4, 150), dtype=torch.bool, device="cuda")
+    mask[:, 0, :10] = False
+    mask[:, 1, 40:55] = False
+    mask[:, 2, 120:] = False
+    mask[0, 3, 70:80] = False
+    mask[1, 3, :] = False
+
+    grad_output = torch.randn((2, 4, 150), dtype=torch.float32, generator=torch.Generator().manual_seed(1014)).to("cuda")
+
+    results: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    for b in backends:
+        s = signal.clone().requires_grad_(True)
+        fm = f_min.clone().requires_grad_(True)
+        bt = beta.clone().requires_grad_(True)
+        fd = f_d.clone().requires_grad_(True)
+        out = OneEuroFilter(n_loops=4, backend=b)(s, mask, timeline, fm, bt, fd)
+        out.backward(grad_output)
+        results[b] = (out.detach(), s.grad.detach(), fm.grad.detach(), bt.grad.detach(), fd.grad.detach())
+
+    ref_out, ref_ds, ref_dfm, ref_dbt, ref_dfd = results["torch"]
+    for b in backends[1:]:
+        out, ds, dfm, dbt, dfd = results[b]
+        torch.testing.assert_close(out, ref_out, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(ds, ref_ds, atol=5e-4, rtol=5e-4)
+        torch.testing.assert_close(dfm, ref_dfm, atol=5e-4, rtol=5e-4)
+        torch.testing.assert_close(dbt, ref_dbt, atol=5e-4, rtol=5e-4)
+        torch.testing.assert_close(dfd, ref_dfd, atol=5e-4, rtol=5e-4)
+
+
+def test_oef_invalid_mask_shapes() -> None:
+    # Plain-English purpose:
+    #   Ensure `OneEuroFilter` and `OneEuroFilterModule` reject any mask whose shape is
+    #   neither `(N, T)` nor `(N, C, T)` (including broadcast-style `(N, 1, T)` when `C > 1`,
+    #   mismatched batch/channel/time sizes, and 1D/4D masks).
+    # Tensors:
+    #   - signal: shape (2, 3, 16), dtype float32 on CPU (seed=1015).
+    #   - timeline: shape (2, 16), dtype float32 on CPU.
+    #   - f_min, beta, f_d: shape (3,), dtype float32 on CPU.
+    #   - invalid_masks: boolean tensors with shapes (2, 1, 16), (2, 4, 16), (3, 16),
+    #     (2, 15), (16,), and (2, 3, 1, 16).
+    signal, _, timeline, f_min, beta, f_d = _make_oef_inputs(2, 3, 16, device="cpu", seed=1015)
+    oef = OneEuroFilter(n_loops=2, backend="torch")
+    mod = OneEuroFilterModule(n_channels=3, n_loops=2, backend="torch")
+
+    invalid_shapes = [
+        (2, 1, 16),
+        (2, 4, 16),
+        (3, 16),
+        (2, 15),
+        (16,),
+        (2, 3, 1, 16),
+    ]
+    for shape in invalid_shapes:
+        bad_mask = torch.ones(shape, dtype=torch.bool)
+        with pytest.raises(AssertionError, match="mask shape"):
+            oef(signal, bad_mask, timeline, f_min, beta, f_d)
+        with pytest.raises(AssertionError, match="mask shape"):
+            mod(signal, bad_mask, timeline)
