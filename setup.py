@@ -1,10 +1,11 @@
 import os, sys
 
+from pathlib import Path
 from setuptools import setup
 
 
 # 1. Constants
-BASE_VERSION = "0.2.0"
+BASE_VERSION = (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip()
 VALID_CUDA_TAGS = {"cu12", "cu13"}
 cuda_tag = os.environ.get("TORCHOEF_CUDA_TAG", "").strip()
 if cuda_tag and cuda_tag not in VALID_CUDA_TAGS:
