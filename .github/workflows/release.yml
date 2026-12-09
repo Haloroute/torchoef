@@ -22,34 +22,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify tag matches setup.py BASE_VERSION
+      - name: Verify tag matches VERSION
         id: check
         shell: bash
         run: |
           python3 - <<'PY'
-          import ast, os, pathlib, sys
+          import os, pathlib, sys
 
-          tree = ast.parse(pathlib.Path("setup.py").read_text(encoding="utf-8"))
-          base_version = None
-          for node in tree.body:
-              if isinstance(node, ast.Assign):
-                  for target in node.targets:
-                      if isinstance(target, ast.Name) and target.id == "BASE_VERSION":
-                          base_version = ast.literal_eval(node.value)
-                          break
-
-          if not isinstance(base_version, str) or not base_version:
-              sys.exit("ERROR: Could not read BASE_VERSION string from setup.py")
+          base_version = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
+          if not base_version:
+              sys.exit("ERROR: VERSION file is empty")
 
           tag = os.environ["GITHUB_REF_NAME"]
           expected_tag = f"v{base_version}"
           if tag != expected_tag:
               sys.exit(
-                  f"ERROR: Git tag {tag!r} does not match setup.py BASE_VERSION={base_version!r} "
+                  f"ERROR: Git tag {tag!r} does not match VERSION={base_version!r} "
                   f"(expected tag {expected_tag!r})."
               )
 
-          print(f"Verified tag {tag} matches BASE_VERSION={base_version}")
+          print(f"Verified tag {tag} matches VERSION={base_version}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"version={base_version}\n")
           PY
