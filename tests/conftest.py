@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import math
 import sys
 from pathlib import Path
 
@@ -216,39 +217,48 @@ def sequential_true_oef_ref(
     f_d_64 = f_d.detach().to(device="cpu", dtype=torch.float64)
 
     N, C, T = x.shape
+    if m.ndim == 2:
+        m = m.unsqueeze(1).expand(N, C, T)
+    assert m.shape == (N, C, T), f"Expected mask shape {(N, T)} or {(N, C, T)}, got {tuple(mask.shape)}"
     out = torch.zeros((N, C, T), dtype=torch.float64)
 
     for n in range(N):
-        seen_first = False
-        last_t = 0.0
-        x_hat = torch.zeros(C, dtype=torch.float64)
-        v_hat = torch.zeros(C, dtype=torch.float64)
-        for i in range(T):
-            if not m[n, i]:
-                out[n, :, i] = x_hat
-                continue
-            if not seen_first:
-                seen_first = True
-                last_t = float(t[n, i])
-                x_hat = x[n, :, i].clone()
-                v_hat = torch.zeros(C, dtype=torch.float64)
-                out[n, :, i] = x_hat
-                continue
+        for c in range(C):
+            seen_first = False
+            last_t = 0.0
+            x_hat = 0.0
+            v_hat = 0.0
+            f_min_c = float(f_min_64[c])
+            beta_c = float(beta_64[c])
+            f_d_c = float(f_d_64[c])
+            for i in range(T):
+                if not m[n, c, i]:
+                    out[n, c, i] = x_hat
+                    continue
+                x_i = float(x[n, c, i])
+                t_i = float(t[n, i])
+                if not seen_first:
+                    seen_first = True
+                    last_t = t_i
+                    x_hat = x_i
+                    v_hat = 0.0
+                    out[n, c, i] = x_hat
+                    continue
 
-            dt = max(float(t[n, i]) - last_t, eps)
-            last_t = float(t[n, i])
-            two_pi_dt = 2.0 * torch.pi * dt
+                dt = max(t_i - last_t, eps)
+                last_t = t_i
+                two_pi_dt = 2.0 * math.pi * dt
 
-            u_d = f_d_64 * two_pi_dt
-            alpha_d = u_d / (1.0 + u_d)
-            v_raw = (x[n, :, i] - x_hat) / dt
-            v_hat = alpha_d * v_raw + (1.0 - alpha_d) * v_hat
+                u_d = f_d_c * two_pi_dt
+                alpha_d = u_d / (1.0 + u_d)
+                v_raw = (x_i - x_hat) / dt
+                v_hat = alpha_d * v_raw + (1.0 - alpha_d) * v_hat
 
-            f_c = f_min_64 + beta_64 * torch.hypot(v_hat, torch.tensor(eps, dtype=torch.float64))
-            u_x = f_c * two_pi_dt
-            alpha_x = u_x / (1.0 + u_x)
-            x_hat = alpha_x * x[n, :, i] + (1.0 - alpha_x) * x_hat
-            out[n, :, i] = x_hat
+                f_c = f_min_c + beta_c * math.hypot(v_hat, eps)
+                u_x = f_c * two_pi_dt
+                alpha_x = u_x / (1.0 + u_x)
+                x_hat = alpha_x * x_i + (1.0 - alpha_x) * x_hat
+                out[n, c, i] = x_hat
 
     return out
 

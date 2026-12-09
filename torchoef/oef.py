@@ -58,7 +58,7 @@ def _load_scan_fn(backend: Literal["torch", "cuda", "triton"]) -> Callable[[Tens
 
 def _one_euro_filter_fn(
     signal: Tensor, # (N, C, T)
-    mask: Tensor, # (N, T)
+    mask: Tensor, # (N, T) or (N, C, T)
     timeline: Tensor, # (N, T)
     f_min: Tensor, # (C,)
     beta: Tensor, # (C,)
@@ -75,7 +75,7 @@ def _one_euro_filter_fn(
         signal (Tensor):
             Tensor contains input signal to be filtered. Shape (N, C, T).
         mask (Tensor):
-            Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T).
+            Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T) or (N, C, T).
         timeline (Tensor):
             Tensor contains the timepoint of each frame. Must be in ascending order. Shape (N, T).
         f_min (Tensor):
@@ -98,33 +98,38 @@ def _one_euro_filter_fn(
             Returned value. Shape (N, C, T).
     """
     # Step 1: Assert the arguments
+    N, C, T = signal.shape
     assert n_loops > 0, 'The number of loops must be at least 1.'
     assert callable(scan_fn), 'scan_fn must be callable.'
+    assert mask.shape in ((N, T), (N, C, T)), (
+        f'The mask shape must be (N, T) or (N, C, T), got {tuple(mask.shape)}.'
+    )
 
     # Step 2: Expand mask/timeline and classify frame states
-    N, C, T = signal.shape
-    mask = mask.bool().unsqueeze(1) # (N, 1, T)
+    mask = mask.bool() # (N, T) or (N, C, T)
+    if mask.ndim == 2:
+        mask = mask.unsqueeze(1) # (N, 1, T)
     timeline = timeline.unsqueeze(1) # (N, 1, T)
     f_min = f_min.unsqueeze(0).unsqueeze(-1) # (1, C, 1)
     beta = beta.unsqueeze(0).unsqueeze(-1) # (1, C, 1)
     f_d = f_d.unsqueeze(0).unsqueeze(-1) # (1, C, 1)
     eps = torch.tensor(eps, device=signal.device, dtype=signal.dtype)
 
-    c_cum: Tensor = torch.cumsum(mask, dim=-1) # (N, 1, T)
-    i_first: Tensor = torch.logical_and(mask, c_cum == 1) # (N, 1, T)
-    i_update: Tensor = torch.gt(mask, i_first) # (N, 1, T). Equivalent to torch.logical_and(mask, ~i_first)
+    c_cum: Tensor = torch.cumsum(mask, dim=-1) # (N, 1, T) or (N, C, T)
+    i_first: Tensor = torch.logical_and(mask, c_cum == 1) # (N, 1, T) or (N, C, T)
+    i_update: Tensor = torch.gt(mask, i_first) # (N, 1, T) or (N, C, T). Equivalent to torch.logical_and(mask, ~i_first)
 
     # Step 3: Forward-fill last valid timestamps/signals and compute delta_t
-    r_mask: Tensor = ~mask # (N, 1, T)
+    r_mask: Tensor = ~mask # (N, 1, T) or (N, C, T)
     x_clean: Tensor = torch.where(mask, signal, 0) # (N, C, T)
-    t_ff: Tensor = scan_fn(r_mask.to(timeline.dtype), torch.where(mask, timeline, 0)) # (N, 1, T)
+    t_ff: Tensor = scan_fn(r_mask.to(timeline.dtype), torch.where(mask, timeline, 0)) # (N, 1, T) or (N, C, T)
     x_d: Tensor = scan_fn(r_mask.to(signal.dtype).expand(-1, C, -1), x_clean) # (N, C, T)
 
-    t_ff_prev: Tensor = F.pad(t_ff[:, :, :-1], (1, 0)) # (N, 1, T)
-    delta_t: Tensor = torch.where(i_update, (timeline - t_ff_prev).clamp_min(eps), eps) # (N, 1, T)
+    t_ff_prev: Tensor = F.pad(t_ff[:, :, :-1], (1, 0)) # (N, 1, T) or (N, C, T)
+    delta_t: Tensor = torch.where(i_update, (timeline - t_ff_prev).clamp_min(eps), eps) # (N, 1, T) or (N, C, T)
 
     # Step 4: Compute derivative filter coefficients
-    two_pi_dt: Tensor = 2 * torch.pi * delta_t # (N, 1, T)
+    two_pi_dt: Tensor = 2 * torch.pi * delta_t # (N, 1, T) or (N, C, T)
     u_d: Tensor = f_d * two_pi_dt # (N, C, T)
     alpha_d: Tensor = u_d / (1 + u_d) # (N, C, T)
     a_d: Tensor = torch.where(i_first, 0, 1 - torch.where(i_update, alpha_d, 0)) # (N, C, T)
@@ -200,7 +205,7 @@ class OneEuroFilter(nn.Module):
     def forward(
         self,
         signal: Tensor, # (N, C, T)
-        mask: Tensor, # (N, T)
+        mask: Tensor, # (N, T) or (N, C, T)
         timeline: Tensor, # (N, T)
         f_min: Tensor, # (C,)
         beta: Tensor, # (C,)
@@ -212,7 +217,7 @@ class OneEuroFilter(nn.Module):
             signal (Tensor):
                 Tensor contains input signal to be filtered. Shape (N, C, T).
             mask (Tensor):
-                Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T).
+                Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T) or (N, C, T).
             timeline (Tensor):
                 Tensor contains the timepoint of each frame. Must be in ascending order. Shape (N, T).
             f_min (Tensor):
@@ -300,7 +305,7 @@ class OneEuroFilterModule(nn.Module):
             signal (Tensor):
                 Tensor contains input signal to be filtered. Shape (N, C, T).
             mask (Tensor):
-                Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T).
+                Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T) or (N, C, T).
             timeline (Tensor):
                 Tensor contains the timepoint of each frame. Must be in ascending order. Shape (N, T).
 

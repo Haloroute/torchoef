@@ -6,7 +6,7 @@ Differentiable, parallel approximate [One-Euro filter](https://gery.casiez.net/1
 
 The standard One-Euro filter is sequential across time because its adaptive cutoff frequency depends on the smoothed velocity of the previously filtered signal. `torchoef` approximates it in parallel over the time dimension by iterating fixed-point updates, where each iteration solves two first-order linear recurrences (velocity smoothing and signal smoothing) via parallel associative scan.
 
-- **Variable-length & irregular sampling**: Supports arbitrary ascending timestamps (`timeline`) and frame validity masks (`mask`).
+- **Variable-length & irregular sampling**: Supports arbitrary ascending timestamps (`timeline`) and shared `(N, T)` or per-channel `(N, C, T)` frame validity masks (`mask`).
 - **Fixed-parameter & learnable APIs**: Exposes `OneEuroFilter` (takes explicit `f_min`, `beta`, `f_d` tensors) and `OneEuroFilterModule` (per-channel learnable `f_min`, `beta`, and `f_d` constrained via `softplus`).
 - **Memory-efficient gradients**: Optional `skip_grad=True` computes gradients only through the final fixed-point iteration.
 - **Scan backends**:
@@ -62,7 +62,8 @@ from torchoef import OneEuroFilter
 
 N, C, T = 2, 3, 128
 signal = torch.randn(N, C, T)
-mask = torch.ones(N, T, dtype=torch.bool)
+mask = torch.ones(N, T, dtype=torch.bool)  # per-frame masking
+# mask = torch.ones(N, C, T, dtype=torch.bool) # per-channel masking
 timeline = torch.linspace(0.0, 1.0, T).unsqueeze(0).expand(N, T)
 
 f_min = torch.full((C,), 1.0)  # > 0
@@ -85,7 +86,8 @@ from torchoef import OneEuroFilterModule
 
 N, C, T = 2, 3, 128
 signal = torch.randn(N, C, T)
-mask = torch.ones(N, T, dtype=torch.bool)
+mask = torch.ones(N, T, dtype=torch.bool)  # per-frame masking
+# mask = torch.ones(N, C, T, dtype=torch.bool) # per-channel masking
 timeline = torch.linspace(0.0, 1.0, T).unsqueeze(0).expand(N, T)
 
 oef = OneEuroFilterModule(
@@ -101,10 +103,10 @@ filtered = oef(signal, mask, timeline)
 
 | Symbol | Key Arguments |
 | --- | --- |
-| `OneEuroFilter` | `__init__(eps=1e-6, n_loops=4, skip_grad=False, backend="torch")`; `forward(signal (N, C, T), mask (N, T), timeline (N, T), f_min (C,), beta (C,), f_d (C,)) -> (N, C, T)` |
-| `OneEuroFilterModule` | `__init__(n_channels, eps=1e-6, n_loops=4, skip_grad=False, backend="torch")`; `forward(signal (N, C, T), mask (N, T), timeline (N, T)) -> (N, C, T)` |
+| `OneEuroFilter` | `__init__(eps=1e-6, n_loops=4, skip_grad=False, backend="torch")`; `forward(signal (N, C, T), mask (N, T) or (N, C, T), timeline (N, T), f_min (C,), beta (C,), f_d (C,)) -> (N, C, T)` |
+| `OneEuroFilterModule` | `__init__(n_channels, eps=1e-6, n_loops=4, skip_grad=False, backend="torch")`; `forward(signal (N, C, T), mask (N, T) or (N, C, T), timeline (N, T)) -> (N, C, T)` |
 
-- `mask`: `1` / `True` marks valid frames, `0` / `False` marks masked/padding frames.
+- `mask`: `1` / `True` marks valid frames, `0` / `False` marks masked/padding frames. Shape `(N, T)` (shared across channels) or `(N, C, T)` (per-channel).
 - `timeline`: Frame timestamps in ascending order per sequence.
 - `n_loops`: Number of fixed-point iterations (`>= 1`).
 
