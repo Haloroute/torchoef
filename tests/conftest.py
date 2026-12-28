@@ -54,7 +54,7 @@ def _ensure_cuda_extension() -> tuple[bool, str]:
     except (ImportError, OSError):
         pass
 
-    # 2. Fallback: JIT-compile `torchoef/csrc/{module.cpp,warp.cu}` into Torch's cache
+    # 2. Fallback: JIT-compile `torchoef/csrc/{module.cpp,accelerated_scan.cu,exact_loop.cu}` into Torch's cache
     #    using the exact same macros and NVCC flags defined in `setup.py`.
     try:
         from torch.utils.cpp_extension import CUDA_HOME, load
@@ -93,7 +93,8 @@ def _ensure_cuda_extension() -> tuple[bool, str]:
             name="_C",
             sources=[
                 str(CSRC_DIR / "module.cpp"),
-                str(CSRC_DIR / "warp.cu"),
+                str(CSRC_DIR / "accelerated_scan.cu"),
+                str(CSRC_DIR / "exact_loop.cu"),
             ],
             extra_cflags=cxx_flags,
             extra_cuda_cflags=nvcc_flags,

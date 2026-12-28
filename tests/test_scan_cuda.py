@@ -1,4 +1,4 @@
-"""Tests for all custom CUDA C++ warp-scan kernels (`torchoef.accelerated_scan.warp`)."""
+"""Tests for all custom CUDA C++ warp-scan kernels (`torchoef.backends.accelerated_scan.cuda_kernel`)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _run_cuda_fwd_bwd_check(
     gate_low: float = 0.5,
     gate_high: float = 0.99,
 ) -> None:
-    from torchoef.accelerated_scan.warp import scan
+    from torchoef.backends.accelerated_scan.cuda_kernel import scan
 
     gates, tokens = make_stable_scan_inputs(
         shape, dtype=dtype, device="cuda", seed=seed, gate_low=gate_low, gate_high=gate_high
@@ -190,7 +190,7 @@ def test_cuda_scan_unaligned_pointer_paths(T: int) -> None:
     #     with `data_ptr() % 16 != 0` and `requires_grad=True`.
     #   - grad_output: shape (2, 1, T), dtype float32 on CUDA, standard normal N(0, 1)
     #     (seed=2260 + T).
-    from torchoef.accelerated_scan.warp import scan
+    from torchoef.backends.accelerated_scan.cuda_kernel import scan
 
     gates_buf, tokens_buf = make_stable_scan_inputs((3, 1, T), dtype=torch.float32, device="cuda", seed=260 + T)
     gates = gates_buf[1:].detach().requires_grad_(True)
@@ -240,7 +240,7 @@ def test_cuda_scan_non_contiguous_inputs() -> None:
     #     (seed=281), transposed via `.transpose(1, 2)` to non-contiguous shape (2, 4, 95).
     #   - grad_raw: shape (2, 95, 4), dtype float32 on CUDA, standard normal N(0, 1)
     #     (seed=282), transposed via `.transpose(1, 2)` to non-contiguous shape (2, 4, 95).
-    from torchoef.accelerated_scan.warp import scan
+    from torchoef.backends.accelerated_scan.cuda_kernel import scan
 
     g0 = torch.Generator(device="cpu").manual_seed(280)
     g1 = torch.Generator(device="cpu").manual_seed(281)
@@ -278,7 +278,7 @@ def test_cuda_scan_fake_tensor_and_validation() -> None:
     #   - Invalid 2D CUDA tensors: shape (4, 16), dtype float32 on CUDA via `torch.ones(...)`.
     #   - Mismatched-shape CUDA tensors: shape (2, 4, 16) vs (2, 4, 12), dtype float32 on CUDA.
     #   - Mismatched-dtype CUDA tensors: float32 vs float16, both shape (2, 4, 16) on CUDA.
-    from torchoef.accelerated_scan.warp import scan, warp_backward, warp_forward
+    from torchoef.backends.accelerated_scan.cuda_kernel import scan, warp_backward, warp_forward
 
     with FakeTensorMode():
         fg = torch.empty((2, 4, 128), dtype=torch.float32, device="cuda")

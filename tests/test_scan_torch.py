@@ -1,11 +1,11 @@
-"""Tests for the pure-PyTorch reference scan kernel (`torchoef.accelerated_scan.ref`)."""
+"""Tests for the pure-PyTorch reference scan kernel (`torchoef.backends.accelerated_scan.torch_kernel`)."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 
-from torchoef.accelerated_scan.ref import scan
+from torchoef.backends.accelerated_scan.torch_kernel import scan
 
 from conftest import (
     CUDA_AVAILABLE,
