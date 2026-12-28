@@ -45,7 +45,8 @@ if cuda_tag:
             name="torchoef._C",
             sources=[
                 "torchoef/csrc/module.cpp", # PyModuleDef / PyInit__C (CPython Limited API)
-                "torchoef/csrc/warp.cu", # CUDA kernels + STABLE_TORCH_LIBRARY
+                "torchoef/csrc/accelerated_scan.cu", # Accelerated scan CUDA kernels + STABLE_TORCH_LIBRARY
+                "torchoef/csrc/exact_loop.cu", # Exact One-Euro filter CUDA kernels + STABLE_TORCH_LIBRARY
             ],
             define_macros=[
                 ("Py_LIMITED_API", "0x030a0000"), # Python 3.10+ abi3

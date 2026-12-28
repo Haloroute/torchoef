@@ -10,7 +10,7 @@ namespace {
 static struct PyModuleDef torchoef_c_module = {
     PyModuleDef_HEAD_INIT,
     "_C",
-    "torchoef CUDA accelerated scan extension",
+    "torchoef CUDA kernels extension",
     -1,
     nullptr,
 };

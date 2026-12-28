@@ -1,6 +1,6 @@
 import torch
 
-from .. import _C  # noqa: F401
+from ... import _C  # noqa: F401
 from torch import Tensor
 from torch.library import register_autograd, register_fake
 

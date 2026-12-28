@@ -1,4 +1,4 @@
-"""Tests for all Triton GPU scan kernels (`torchoef.accelerated_scan.scalar`)."""
+"""Tests for all Triton GPU scan kernels (`torchoef.backends.accelerated_scan.triton_kernel`)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _run_triton_fwd_bwd_check(
     dtype: torch.dtype = torch.float32,
     seed: int = 42,
 ) -> None:
-    from torchoef.accelerated_scan.scalar import scan
+    from torchoef.backends.accelerated_scan.triton_kernel import scan
 
     gates, tokens = make_stable_scan_inputs(shape, dtype=dtype, device="cuda", seed=seed)
     gates.requires_grad_(True)
@@ -179,7 +179,7 @@ def test_triton_scan_unaligned_pointer_multi_1d() -> None:
     #     whose `data_ptr() % 16 != 0`, with `requires_grad=True`.
     #   - grad_output: shape (2, 1, 1503), dtype float32 on CUDA, standard normal N(0, 1)
     #     (seed=1060).
-    from torchoef.accelerated_scan.scalar import scan
+    from torchoef.backends.accelerated_scan.triton_kernel import scan
 
     gates_buf, tokens_buf = make_stable_scan_inputs((3, 1, 1503), dtype=torch.float32, device="cuda", seed=60)
     gates = gates_buf[1:].detach().requires_grad_(True)
@@ -215,7 +215,7 @@ def test_triton_scan_dtypes(dtype: torch.dtype, T: int) -> None:
     #     (seed=70 + T) with `requires_grad=True`.
     #   - grad_output: same shape and dtype on CUDA, sampled from standard normal N(0, 1)
     #     (seed=1070 + T).
-    from torchoef.accelerated_scan.scalar import scan
+    from torchoef.backends.accelerated_scan.triton_kernel import scan
 
     shape = (2, 4, T)
     gates, tokens = make_stable_scan_inputs(
@@ -250,7 +250,7 @@ def test_triton_scan_non_contiguous_inputs() -> None:
     #     (seed=81), transposed via `.transpose(1, 2)` to non-contiguous shape (2, 4, 73).
     #   - grad_raw: shape (2, 73, 4), dtype float32 on CUDA, standard normal N(0, 1)
     #     (seed=82), transposed via `.transpose(1, 2)` to non-contiguous shape (2, 4, 73).
-    from torchoef.accelerated_scan.scalar import scan
+    from torchoef.backends.accelerated_scan.triton_kernel import scan
 
     g0 = torch.Generator(device="cpu").manual_seed(80)
     g1 = torch.Generator(device="cpu").manual_seed(81)
@@ -292,7 +292,7 @@ def test_triton_scan_fake_tensor_and_validation() -> None:
     #     (2, 4, 12), dtype float32 on CUDA via `torch.ones(...)`.
     #   - Mismatched-dtype CUDA tensors: `g_f32` (float32) vs `t_f16` (float16), both
     #     shape (2, 4, 16) on CUDA via `torch.ones(...)`.
-    from torchoef.accelerated_scan.scalar import scalar_backward, scalar_forward, scan
+    from torchoef.backends.accelerated_scan.triton_kernel import scalar_backward, scalar_forward, scan
 
     with FakeTensorMode():
         fg = torch.empty((2, 4, 128), dtype=torch.float32, device="cuda")
