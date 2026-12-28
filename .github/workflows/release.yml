@@ -85,7 +85,8 @@ jobs:
           with tarfile.open(sdist, "r:gz") as tf:
               sdist_names = tf.getnames()
           assert any(n.endswith("torchoef/csrc/module.cpp") for n in sdist_names), "module.cpp missing from sdist"
-          assert any(n.endswith("torchoef/csrc/warp.cu") for n in sdist_names), "warp.cu missing from sdist"
+          assert any(n.endswith("torchoef/csrc/accelerated_scan.cu") for n in sdist_names), "accelerated_scan.cu missing from sdist"
+          assert any(n.endswith("torchoef/csrc/exact_loop.cu") for n in sdist_names), "exact_loop.cu missing from sdist"
           print(f"Verified {whl.name} and {sdist.name}")
           PY
 
@@ -205,7 +206,7 @@ jobs:
 
           "$PY" -m pip install --no-deps "$EXPECTED_WHL"
           cd /tmp
-          "$PY" -c "import torch, torchoef, torchoef._C; from torchoef.accelerated_scan.warp import warp_forward, warp_backward; print(torchoef._C.__file__)"
+          "$PY" -c "import torch, torchoef, torchoef._C; from torchoef.backends.accelerated_scan.cuda_kernel import warp_forward, warp_backward; from torchoef.backends.exact_loop.cuda_kernel import exact_loop, exact_loop_cuda_forward, exact_loop_cuda_forward_infer, exact_loop_cuda_backward; print(torchoef._C.__file__)"
           EOF
 
       - name: Upload Linux CUDA wheel
@@ -291,7 +292,7 @@ jobs:
 
           python -m pip install --no-deps $whl
           Push-Location $env:TEMP
-          python -c "import torch, torchoef, torchoef._C; from torchoef.accelerated_scan.warp import warp_forward, warp_backward; print(torchoef._C.__file__)"
+          python -c "import torch, torchoef, torchoef._C; from torchoef.backends.accelerated_scan.cuda_kernel import warp_forward, warp_backward; from torchoef.backends.exact_loop.cuda_kernel import exact_loop, exact_loop_cuda_forward, exact_loop_cuda_forward_infer, exact_loop_cuda_backward; print(torchoef._C.__file__)"
           Pop-Location
 
       - name: Upload Windows CUDA wheel
