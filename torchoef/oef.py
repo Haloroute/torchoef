@@ -1,62 +1,92 @@
-import importlib.util, sys, torch
+import torch
+
 import torch.nn as nn
 import torch.nn.functional as F
 
 from collections.abc import Callable
+from functools import partial
 from torch import Tensor
 from typing import Literal
 
-
-def _load_scan_fn(backend: Literal["torch", "cuda", "triton"]) -> Callable[[Tensor, Tensor], Tensor]:
-    """Lazily import and return the scan function for the requested backend."""
-    if backend == "torch":
-        from .accelerated_scan.ref import scan
-        return scan
-    if backend == "triton":
-        try:
-            from .accelerated_scan.scalar import scan
-            return scan
-        except ModuleNotFoundError as e:
-            if e.name == "triton" or (e.name and e.name.startswith("triton.")):
-                if sys.platform == "win32":
-                    raise RuntimeError(
-                        "Backend 'triton' is not available because 'triton' is not installed. "
-                        "On Windows, install it with: pip install triton-windows"
-                    ) from e
-                raise RuntimeError(
-                    "Backend 'triton' is not available because 'triton' is not installed. "
-                    "On Linux, it is normally bundled with CUDA builds of PyTorch (or install it with: pip install triton)."
-                ) from e
-            raise RuntimeError(f"Backend 'triton' failed to import: {e}") from e
-        except Exception as e:
-            raise RuntimeError(f"Backend 'triton' failed to initialize: {e}") from e
-    if backend == "cuda":
-        try:
-            from .accelerated_scan.warp import scan
-            return scan
-        except (ImportError, OSError) as e:
-            cuda_ver = torch.version.cuda or "None (CPU-only PyTorch)"
-            ext_name = f"{__package__}._C" if __package__ else "torchoef._C"
-            if importlib.util.find_spec(ext_name) is None:
-                raise RuntimeError(
-                    "Backend 'cuda' is not available because the pre-built CUDA extension ('torchoef._C') "
-                    "is not installed. Reinstall 'torchoef' with --extra-index-url pointing to the CUDA wheel index "
-                    "matching your PyTorch CUDA major version "
-                    "(https://haloroute.github.io/torchoef/whl/cu12/ for CUDA 12.6+ or "
-                    "https://haloroute.github.io/torchoef/whl/cu13/ for CUDA 13.0+; "
-                    f"detected torch.version.cuda={cuda_ver})."
-                ) from e
-            raise RuntimeError(
-                f"Backend 'cuda' failed to load the compiled CUDA extension ('torchoef._C'): {e}. "
-                "Ensure the installed 'torchoef' CUDA wheel (+cu12 vs +cu13) matches your PyTorch CUDA runtime "
-                f"(detected torch.version.cuda={cuda_ver})."
-            ) from e
-        except Exception as e:
-            raise RuntimeError(f"Backend 'cuda' failed to initialize: {e}") from e
-    raise ValueError(f'The backend argument must be in ["torch", "cuda", "triton"], got {backend!r}.')
+from .utils import _load_loop_fn, _load_scan_fn
 
 
-def _one_euro_filter_fn(
+def _one_euro_filter_exact_fn(
+    signal: Tensor, # (N, C, T)
+    mask: Tensor, # (N, T) or (N, C, T)
+    timeline: Tensor, # (N, T)
+    f_min: Tensor, # (C,)
+    beta: Tensor, # (C,)
+    f_d: Tensor, # (C,)
+    *,
+    eps: float = 1e-6,
+    loop_fn: Callable[..., Tensor],
+) -> Tensor:
+    """Calculate the exact One-Euro filter value sequentially across time.
+
+    Args:
+        signal (Tensor):
+            Tensor contains input signal to be filtered. Shape (N, C, T).
+        mask (Tensor):
+            Tensor that masks the frame that don't need to be filtered (like padding values). 1 means valid, 0 means masking. Shape (N, T) or (N, C, T).
+        timeline (Tensor):
+            Tensor contains the timepoint of each frame. Must be in ascending order. Shape (N, T).
+        f_min (Tensor):
+            Tensor contains the f_min parameter (per-channel). Must be greater than 0. Shape (C,).
+        beta (Tensor):
+            Tensor contains the beta parameter (per-channel). Must be greater than or equal to 0. Shape (C,).
+        f_d (Tensor):
+            Tensor contains the f_d parameter (per-channel). Must be greater than 0. Shape (C,).
+        eps (float):
+            Small constant to avoid division by zero. Defaults to 1e-6.
+        loop_fn (Callable[..., Tensor]):
+            Backend recurrence loop function.
+
+    Returns:
+        Tensor:
+            Returned value. Shape (N, C, T).
+    """
+    # Step 1: Assert the arguments
+    N, C, T = signal.shape
+    assert eps > 0, 'The eps argument must be greater than 0.'
+    assert callable(loop_fn), 'loop_fn must be callable.'
+    assert mask.shape in ((N, T), (N, C, T)), (
+        f'The mask shape must be (N, T) or (N, C, T), got {tuple(mask.shape)}.'
+    )
+    if T == 0:
+        return signal.clone()
+
+    # Step 2: Expand mask/timeline and classify frame states
+    mask = mask.bool() # (N, T) or (N, C, T)
+    if mask.ndim == 2:
+        mask = mask.unsqueeze(1) # (N, 1, T)
+    timeline = timeline.unsqueeze(1) # (N, 1, T)
+    f_min = f_min.to(signal.dtype) # (C,)
+    beta = beta.to(signal.dtype) # (C,)
+    f_d = f_d.unsqueeze(0).unsqueeze(-1) # (1, C, 1)
+    eps_t = torch.tensor(eps, device=signal.device, dtype=signal.dtype)
+
+    c_cum: Tensor = torch.cumsum(mask, dim=-1) # (N, 1, T) or (N, C, T)
+    i_first: Tensor = torch.logical_and(mask, c_cum == 1) # (N, 1, T) or (N, C, T)
+    i_update: Tensor = torch.gt(mask, i_first) # (N, 1, T) or (N, C, T)
+
+    # Step 3: Precompute cleaned signal, delta_t, and derivative filter coefficient
+    x_clean: Tensor = torch.where(mask, signal, 0) # (N, C, T)
+    idx: Tensor = torch.arange(T, device=signal.device).view(1, 1, T)
+    last_valid_idx: Tensor = torch.cummax(torch.where(mask, idx, 0), dim=-1).values
+    prev_valid_idx: Tensor = F.pad(last_valid_idx[:, :, :-1], (1, 0))
+    t_prev: Tensor = timeline.expand_as(prev_valid_idx).gather(-1, prev_valid_idx)
+    delta_t: Tensor = torch.where(i_update, (timeline - t_prev).clamp_min(eps_t), eps_t).to(signal.dtype) # (N, 1, T) or (N, C, T)
+
+    two_pi_dt: Tensor = 2 * torch.pi * delta_t # (N, 1, T) or (N, C, T)
+    u_d: Tensor = f_d * two_pi_dt # (N, C, T)
+    alpha_d: Tensor = (u_d / (1 + u_d)).to(signal.dtype) # (N, C, T)
+
+    # Step 4: Run exact sequential recurrence over time
+    return loop_fn(x_clean, i_first, i_update, delta_t, alpha_d, f_min, beta, eps)
+
+
+def _one_euro_filter_approx_fn(
     signal: Tensor, # (N, C, T)
     mask: Tensor, # (N, T) or (N, C, T)
     timeline: Tensor, # (N, T)
@@ -168,13 +198,14 @@ def _one_euro_filter_fn(
 
 
 class OneEuroFilter(nn.Module):
-    """nn.Module wrapper around the parallel One-Euro filter with user-provided per-channel parameters (`f_min`, `beta`, `f_d`)."""
+    """nn.Module wrapper around the One-Euro filter with user-provided per-channel parameters (`f_min`, `beta`, `f_d`)."""
     def __init__(
         self,
         eps: float = 1e-6,
         n_loops: int = 4,
         skip_grad: bool = False,
-        backend: Literal["torch", "cuda", "triton"] = "torch"
+        backend: Literal["torch", "cuda", "triton"] = "torch",
+        mode: Literal["exact", "approx"] = "exact"
     ):
         """Initialize the OneEuroFilter.
 
@@ -186,7 +217,9 @@ class OneEuroFilter(nn.Module):
             skip_grad (bool):
                 Skip the gradient calculation for all loops, except the last one. Defaults to False.
             backend (str):
-                Backend to calculate the parallel scan ('torch', 'cuda', or 'triton'). Defaults to 'torch'.
+                Backend to use ('torch', 'cuda', or 'triton'). Defaults to 'torch'.
+            mode (str):
+                Algorithm mode to use ('exact' or 'approx'). Defaults to 'exact'.
         """
         super().__init__()
 
@@ -194,13 +227,30 @@ class OneEuroFilter(nn.Module):
         assert eps > 0, 'The eps argument must be greater than 0.'
         assert n_loops > 0, 'The number of loops must be at least 1.'
         assert backend in ["torch", "cuda", "triton"], 'The backend argument must be in ["torch", "cuda", "triton"].'
+        assert mode in ["exact", "approx"], 'The mode argument must be in ["exact", "approx"].'
 
         # Import the arguments
         self.eps = eps
         self.n_loops = n_loops
         self.skip_grad = skip_grad
         self.backend = backend
-        self.scan_fn = _load_scan_fn(backend)
+        self.mode = mode
+        if mode == "exact":
+            self._kernel_fn = _load_loop_fn(backend)
+            self.oef_fn = partial(
+                _one_euro_filter_exact_fn,
+                eps=eps,
+                loop_fn=self._kernel_fn,
+            )
+        else:
+            self._kernel_fn = _load_scan_fn(backend)
+            self.oef_fn = partial(
+                _one_euro_filter_approx_fn,
+                eps=eps,
+                n_loops=n_loops,
+                skip_grad=skip_grad,
+                scan_fn=self._kernel_fn,
+            )
 
     def forward(
         self,
@@ -231,22 +281,11 @@ class OneEuroFilter(nn.Module):
             Tensor:
                 Filtered signal tensor. Shape (N, C, T).
         """
-        return _one_euro_filter_fn(
-            signal,
-            mask,
-            timeline,
-            f_min,
-            beta,
-            f_d,
-            eps=self.eps,
-            n_loops=self.n_loops,
-            skip_grad=self.skip_grad,
-            scan_fn=self.scan_fn
-        )
+        return self.oef_fn(signal, mask, timeline, f_min, beta, f_d)
 
 
 class OneEuroFilterModule(nn.Module):
-    """Learnable nn.Module that calculates the approximate One-Euro filter value in parallel, using fixed-point algorithm and accelerated scan.
+    """Learnable nn.Module that calculates the One-Euro filter using either the exact sequential algorithm or the parallel fixed-point approximation.
 
     Maintains unconstrained per-channel learnable parameters (`f_min`, `beta`, `f_d`) transformed via softplus during the forward pass to satisfy the One-Euro filter domain constraints.
     """
@@ -256,7 +295,8 @@ class OneEuroFilterModule(nn.Module):
         eps: float = 1e-6,
         n_loops: int = 4,
         skip_grad: bool = False,
-        backend: Literal["torch", "cuda", "triton"] = "torch"
+        backend: Literal["torch", "cuda", "triton"] = "torch",
+        mode: Literal["exact", "approx"] = "exact"
     ):
         """Initialize the OneEuroFilterModule.
 
@@ -270,7 +310,9 @@ class OneEuroFilterModule(nn.Module):
             skip_grad (bool):
                 Skip the gradient calculation for all loops, except the last one. Defaults to False.
             backend (str):
-                Backend to calculate the parallel scan ('torch', 'cuda', or 'triton'). Defaults to 'torch'.
+                Backend to use ('torch', 'cuda', or 'triton'). Defaults to 'torch'.
+            mode (str):
+                Algorithm mode to use ('exact' or 'approx'). Defaults to 'exact'.
         """
         super().__init__()
 
@@ -279,6 +321,7 @@ class OneEuroFilterModule(nn.Module):
         assert n_channels > 0, 'The number of channels must be at least 1.'
         assert n_loops > 0, 'The number of loops must be at least 1.'
         assert backend in ["torch", "cuda", "triton"], 'The backend argument must be in ["torch", "cuda", "triton"].'
+        assert mode in ["exact", "approx"], 'The mode argument must be in ["exact", "approx"].'
 
         # Import the arguments
         self.eps = eps
@@ -286,7 +329,23 @@ class OneEuroFilterModule(nn.Module):
         self.n_loops = n_loops
         self.backend = backend
         self.skip_grad = skip_grad
-        self.scan_fn = _load_scan_fn(backend)
+        self.mode = mode
+        if mode == "exact":
+            self._kernel_fn = _load_loop_fn(backend)
+            self.oef_fn = partial(
+                _one_euro_filter_exact_fn,
+                eps=eps,
+                loop_fn=self._kernel_fn,
+            )
+        else:
+            self._kernel_fn = _load_scan_fn(backend)
+            self.oef_fn = partial(
+                _one_euro_filter_approx_fn,
+                eps=eps,
+                n_loops=n_loops,
+                skip_grad=skip_grad,
+                scan_fn=self._kernel_fn,
+            )
 
         # Initialize the One-Euro filter parameters
         self.f_min = nn.Parameter(torch.zeros(n_channels))
@@ -319,15 +378,4 @@ class OneEuroFilterModule(nn.Module):
         f_d = F.softplus(self.f_d) + self.eps
 
         # Step 2: Compute the One-Euro filter output using the softplus-transformed parameters
-        return _one_euro_filter_fn(
-            signal,
-            mask,
-            timeline,
-            f_min,
-            beta,
-            f_d,
-            eps=self.eps,
-            n_loops=self.n_loops,
-            skip_grad=self.skip_grad,
-            scan_fn=self.scan_fn
-        )
+        return self.oef_fn(signal, mask, timeline, f_min, beta, f_d)
